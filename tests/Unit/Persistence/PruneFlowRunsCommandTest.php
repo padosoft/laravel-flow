@@ -4,10 +4,16 @@ declare(strict_types=1);
 
 namespace Padosoft\LaravelFlow\Tests\Unit\Persistence;
 
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
 use Padosoft\LaravelFlow\FlowRun;
+use Padosoft\LaravelFlow\Graph\GraphDefinition;
+use Padosoft\LaravelFlow\Graph\GraphNode;
+use Padosoft\LaravelFlow\Persistence\FlowPruner;
 
 final class PruneFlowRunsCommandTest extends PersistenceTestCase
 {
@@ -96,13 +102,122 @@ final class PruneFlowRunsCommandTest extends PersistenceTestCase
             ->assertExitCode(1);
     }
 
-    private function insertRunGraph(string $runId, string $status, ?string $finishedAt): void
+    public function test_prune_aggregates_counts_before_deleting(): void
+    {
+        $this->migrateFlowTables();
+        Date::setTestNow(Carbon::parse('2026-05-03 12:00:00'));
+
+        try {
+            foreach (['s1', 's2', 's3'] as $id) {
+                $this->insertRunGraph($id, FlowRun::STATUS_SUCCEEDED, '2026-03-01 10:00:00');
+            }
+            $this->insertRunGraph('f1', FlowRun::STATUS_FAILED, '2026-03-01 11:00:00');
+            $this->insertRunGraph('f2', 'dead_letter', '2026-03-01 12:00:00');
+            $this->insertRunGraph('c1', FlowRun::STATUS_ABORTED, '2026-03-01 13:00:00');
+
+            $this->artisan('flow:prune', ['--days' => '30', '--force' => true])->assertExitCode(0);
+        } finally {
+            Date::setTestNow();
+        }
+
+        $this->assertSame(0, DB::table('flow_runs')->count());
+        $rows = DB::table('flow_run_daily_stats')->get();
+        $this->assertCount(1, $rows);
+        $row = $rows->first();
+        $this->assertSame('flow.prune', $row->definition_name);
+        $this->assertSame(0, (int) $row->definition_id);
+        $this->assertSame('2026-03-01', substr((string) $row->date, 0, 10));
+        $this->assertSame([3, 2, 1], [(int) $row->succeeded, (int) $row->failed, (int) $row->cancelled]);
+    }
+
+    public function test_prune_adds_to_existing_daily_row(): void
+    {
+        $this->migrateFlowTables();
+        Date::setTestNow(Carbon::parse('2026-05-03 12:00:00'));
+
+        try {
+            $this->insertRunGraph('a', FlowRun::STATUS_SUCCEEDED, '2026-03-01 10:00:00');
+            $this->artisan('flow:prune', ['--days' => '30', '--force' => true])->assertExitCode(0);
+            $this->insertRunGraph('b', FlowRun::STATUS_SUCCEEDED, '2026-03-01 18:00:00');
+            $this->insertRunGraph('c', 'partially_succeeded', '2026-03-01 19:00:00');
+            $this->artisan('flow:prune', ['--days' => '30', '--force' => true])->assertExitCode(0);
+        } finally {
+            Date::setTestNow();
+        }
+
+        $row = DB::table('flow_run_daily_stats')->sole();
+        $this->assertSame([2, 1, 0], [(int) $row->succeeded, (int) $row->failed, (int) $row->cancelled]);
+    }
+
+    public function test_dry_run_writes_no_aggregates(): void
+    {
+        $this->migrateFlowTables();
+        Date::setTestNow(Carbon::parse('2026-05-03 12:00:00'));
+
+        try {
+            $this->insertRunGraph('a', FlowRun::STATUS_SUCCEEDED, '2026-03-01 10:00:00');
+            $result = (new FlowPruner(null))->prune(Date::now()->subDays(30)->toDateTimeImmutable(), 500, true);
+        } finally {
+            Date::setTestNow();
+        }
+
+        $this->assertSame(1, $result->runs);
+        $this->assertSame(0, $result->aggregatedRuns);
+        $this->assertSame(0, DB::table('flow_run_daily_stats')->count());
+        $this->assertRunExists('a');
+    }
+
+    public function test_runs_of_different_versions_get_their_definition_id(): void
+    {
+        $this->migrateFlowTables();
+        $repository = $this->app->make(DefinitionRepository::class);
+        $graph = new GraphDefinition([new GraphNode('n', 'flow.merge')], []);
+        $v1 = $repository->createDraft('automazione', $graph);
+        $v2 = $repository->createDraft('automazione', $graph);
+        Date::setTestNow(Carbon::parse('2026-05-03 12:00:00'));
+
+        try {
+            $this->insertRunGraph('r1', FlowRun::STATUS_SUCCEEDED, '2026-03-01 10:00:00', 'automazione', 1);
+            $this->insertRunGraph('r2', FlowRun::STATUS_FAILED, '2026-03-01 10:00:00', 'automazione', 2);
+            $result = (new FlowPruner(null))->prune(Date::now()->subDays(30)->toDateTimeImmutable());
+        } finally {
+            Date::setTestNow();
+        }
+
+        $this->assertSame(2, $result->aggregatedRuns);
+        $byId = DB::table('flow_run_daily_stats')->get()->keyBy(static fn (object $row): int => (int) $row->definition_id);
+        $this->assertSame(1, (int) $byId[$v1->id]->succeeded);
+        $this->assertSame(1, (int) $byId[$v2->id]->failed);
+    }
+
+    public function test_chunk_failure_rolls_back_both_delete_and_aggregate(): void
+    {
+        $this->migrateFlowTables();
+        Date::setTestNow(Carbon::parse('2026-05-03 12:00:00'));
+        $this->insertRunGraph('a', FlowRun::STATUS_SUCCEEDED, '2026-03-01 10:00:00');
+        Schema::drop('flow_audit');
+
+        try {
+            (new FlowPruner(null))->prune(Date::now()->subDays(30)->toDateTimeImmutable());
+            $this->fail('expected the chunk to fail');
+        } catch (QueryException) {
+        } finally {
+            Date::setTestNow();
+        }
+
+        $this->assertRunExists('a');
+        $this->assertSame(1, DB::table('flow_run_nodes')->where('run_id', 'a')->count());
+        $this->assertSame(0, DB::table('flow_run_daily_stats')->count());
+    }
+
+    private function insertRunGraph(string $runId, string $status, ?string $finishedAt, string $definition = 'flow.prune', ?int $version = null): void
     {
         $timestamp = Carbon::parse('2026-03-01 09:00:00');
 
         DB::table('flow_runs')->insert([
             'created_at' => $timestamp,
-            'definition_name' => 'flow.prune',
+            'definition_name' => $definition,
+            'definition_version' => $version,
             'dry_run' => false,
             'finished_at' => $finishedAt === null ? null : Carbon::parse($finishedAt),
             'id' => $runId,

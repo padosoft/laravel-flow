@@ -593,6 +593,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             __DIR__.'/../database/migrations/2026_09_28_000002_add_resume_at_to_flow_run_nodes.php' => $this->app->databasePath('migrations/2026_09_28_000002_add_resume_at_to_flow_run_nodes.php'),
             __DIR__.'/../database/migrations/2026_12_12_000001_add_v3_columns_to_flow_runs.php' => $this->app->databasePath('migrations/2026_12_12_000001_add_v3_columns_to_flow_runs.php'),
             __DIR__.'/../database/migrations/2026_12_12_000002_add_approvers_to_flow_approvals.php' => $this->app->databasePath('migrations/2026_12_12_000002_add_approvers_to_flow_approvals.php'),
+            __DIR__.'/../database/migrations/2026_12_12_000003_create_flow_run_daily_stats_table.php' => $this->app->databasePath('migrations/2026_12_12_000003_create_flow_run_daily_stats_table.php'),
         ], 'laravel-flow-migrations');
 
         $this->commands([

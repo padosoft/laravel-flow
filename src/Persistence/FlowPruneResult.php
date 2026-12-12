@@ -13,6 +13,8 @@ final class FlowPruneResult
         public readonly int $runs,
         public readonly int $steps,
         public readonly int $audit,
+        // Runs counted into flow_run_daily_stats before deletion (0 on a dry run).
+        public readonly int $aggregatedRuns = 0,
     ) {}
 
     public function total(): int

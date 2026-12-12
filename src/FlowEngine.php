@@ -44,6 +44,7 @@ use Padosoft\LaravelFlow\Executor\GraphRunner;
 use Padosoft\LaravelFlow\Executor\GraphRunResult;
 use Padosoft\LaravelFlow\Executor\Jobs\CoordinatorJob;
 use Padosoft\LaravelFlow\Executor\QueueGraphCoordinator;
+use Padosoft\LaravelFlow\Executor\RunRetrier;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Executor\State\RunState;
 use Padosoft\LaravelFlow\Graph\Exceptions\DefinitionLifecycleException;
@@ -586,6 +587,116 @@ class FlowEngine
             // caller can map to a retryable 503 rather than a 409 state conflict.
             throw new PersistenceUnavailableException('Webhook redelivery failed.', previous: $e);
         }
+    }
+
+    /**
+     * Alias of {@see self::cancel()} (3.0 naming used by the host packages).
+     *
+     * @param  array<string, mixed>  $actor
+     */
+    public function cancelRun(string $runId, array $actor = []): FlowRun
+    {
+        return $this->cancel($runId, $actor);
+    }
+
+    /**
+     * Retry a finished graph run as a NEW queued run: same pinned version,
+     * input and execution context; linked through `replayed_from_run_id`
+     * (source) and `root_run_id` (first run of the chain). Without
+     * `$fromNodeId` every node that succeeded is copied (not re-executed)
+     * and the rest runs again; with it, that node and its descendants run
+     * again and every other succeeded node is copied. Returns the new run id.
+     *
+     * @param  array<string, mixed>  $actor  recorded in metadata.retry and the `retry_requested` audit row
+     */
+    public function retryRun(string $runId, ?string $fromNodeId = null, array $actor = []): string
+    {
+        return $this->startRetry($runId, RunRetrier::MODE_RETRY, $fromNodeId, $actor);
+    }
+
+    /**
+     * Run ONE node of a finished graph run again, as a new queued run: its
+     * predecessors' outputs are copied, its descendants are `skipped`.
+     * Returns the new run id.
+     *
+     * @param  array<string, mixed>  $actor
+     */
+    public function rerunNode(string $runId, string $nodeId, array $actor = []): string
+    {
+        return $this->startRetry($runId, RunRetrier::MODE_RERUN_NODE, $nodeId, $actor);
+    }
+
+    /**
+     * @param  array<string, mixed>  $actor
+     */
+    private function startRetry(string $runId, string $mode, ?string $nodeId, array $actor): string
+    {
+        $store = $this->storeForExecution(false);
+
+        if ($store === null) {
+            throw new FlowExecutionException('Retrying a run requires persistence to be enabled.');
+        }
+
+        $source = $this->findRunRecordOrFail($store, $runId);
+        $plan = (new RunRetrier)->plan($source, $store->runNodes()->forRun($runId), $mode, $nodeId);
+        $graph = $plan['graph'];
+
+        $metadata = is_array($source->metadata) ? $source->metadata : [];
+        $metadata['retry'] = ['of' => $source->id, 'from_node' => $nodeId, 'actor' => $actor];
+        $limits = is_array($source->limits) ? $source->limits : [];
+        $options = FlowExecutionOptions::make(
+            correlationId: $source->correlation_id,
+            replayedFromRunId: $source->id,
+            subject: $source->subject,
+            maxSteps: isset($limits['max_steps']) && is_int($limits['max_steps']) ? $limits['max_steps'] : null,
+            maxFanOut: isset($limits['max_fan_out']) && is_int($limits['max_fan_out']) ? $limits['max_fan_out'] : null,
+            metadata: $metadata,
+            queue: $source->queue,
+        );
+        $input = is_array($source->input) ? $source->input : [];
+        $executionContext = is_array($source->execution_context) ? $source->execution_context : [];
+        $definitionName = (string) $source->definition_name;
+        $pin = new DefinitionPin((int) $source->definition_version, (string) $source->definition_checksum);
+
+        /** @var QueueGraphCoordinator $coordinator */
+        $coordinator = $this->container->make(QueueGraphCoordinator::class);
+        $newRunId = $coordinator->start(
+            $graph,
+            $input,
+            $options,
+            $definitionName,
+            $executionContext,
+            $pin,
+            is_string($source->root_run_id) && $source->root_run_id !== '' ? $source->root_run_id : $source->id,
+            $plan['seeds'],
+        );
+
+        if ($this->auditEnabled()) {
+            $store->audit()->append(
+                runId: $newRunId,
+                event: 'retry_requested',
+                payload: ['of' => $source->id, 'mode' => $mode, 'node_id' => $nodeId, 'actor' => $actor],
+                stepName: $nodeId,
+                occurredAt: $this->now(),
+            );
+        }
+
+        /** @var BusDispatcher $bus */
+        $bus = $this->container->make(BusDispatcher::class);
+        $bus->dispatch(new CoordinatorJob(
+            runId: $newRunId,
+            graph: $graph,
+            definitionName: $definitionName,
+            input: $input,
+            queue: $options->queue ?? $this->executorQueue(),
+            lockStore: $this->executorLockStore(),
+            lockSeconds: $this->executorLockSeconds(),
+            lockRetrySeconds: $this->executorLockRetrySeconds(),
+            executionContext: $executionContext,
+            metadata: $options->metadata,
+        ));
+
+        return $newRunId;
     }
 
     /**

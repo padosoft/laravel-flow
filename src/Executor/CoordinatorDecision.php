@@ -23,5 +23,6 @@ final readonly class CoordinatorDecision
         public array $claimed,
         public bool $allTerminal,
         public ?int $maxFanOut = null,
+        public ?string $rootRunId = null,
     ) {}
 }

@@ -208,7 +208,8 @@ final class NodeExecutor
             $scope->runInput ?? [],
             $scope->executionContext ?? [],
             $scope->metadata ?? [],
-            '',
+            // Stable across a run and its retries: same root run, same node.
+            hash('sha256', ($scope->rootRunId ?? $runId).'|'.$node->id),
             $scope?->maxFanOut,
         );
         // A node with no #[Retry] falls back to the executor-wide default

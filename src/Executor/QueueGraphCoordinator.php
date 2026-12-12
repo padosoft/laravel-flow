@@ -67,6 +67,8 @@ final class QueueGraphCoordinator
      *
      * @param  array<string, mixed>  $input
      * @param  array<string, mixed>  $executionContext
+     * @param  string|null  $rootRunId  first run of a retry chain (null = this run)
+     * @param  array<string, array{status: string, outputs: array<string, mixed>|null, active_ports: list<string>|null}>  $seededNodes  nodes a retry starts already settled
      */
     public function start(
         GraphDefinition $graph,
@@ -75,13 +77,15 @@ final class QueueGraphCoordinator
         string $definitionName,
         array $executionContext = [],
         ?DefinitionPin $pin = null,
+        ?string $rootRunId = null,
+        array $seededNodes = [],
     ): string {
         $options ??= new FlowExecutionOptions;
         $runId = $this->generateId();
         $startedAt = ($this->clock)();
         $sequenceOf = array_flip($graph->topologicalOrder());
 
-        $this->connection()->transaction(function () use ($graph, $runId, $definitionName, $input, $options, $startedAt, $sequenceOf, $executionContext, $pin): void {
+        $this->connection()->transaction(function () use ($graph, $runId, $definitionName, $input, $options, $startedAt, $sequenceOf, $executionContext, $pin, $rootRunId, $seededNodes): void {
             $attributes = [
                 'id' => $runId,
                 'definition_name' => $definitionName,
@@ -101,7 +105,7 @@ final class QueueGraphCoordinator
                 'metadata' => $options->metadata === [] ? null : $options->metadata,
                 'limits' => $options->limits(),
                 'queue' => $options->queue,
-                'root_run_id' => $runId,
+                'root_run_id' => $rootRunId ?? $runId,
                 'execution_context' => $executionContext === [] ? null : $executionContext,
             ];
 
@@ -123,11 +127,20 @@ final class QueueGraphCoordinator
                     continue;
                 }
 
+                $seed = $seededNodes[$id] ?? null;
+
                 $this->store->runNodes()->createOrUpdate($runId, $id, [
                     'node_type' => $node->type,
                     'sequence' => $sequenceOf[$id] ?? null,
-                    'status' => NodeState::Pending->value,
+                    'status' => $seed['status'] ?? NodeState::Pending->value,
                     'dry_run_skipped' => false,
+                    // A retry starts these nodes settled, copied from the
+                    // source run: never executed again.
+                    ...($seed !== null ? [
+                        'outputs' => $seed['outputs'],
+                        'finished_at' => $startedAt,
+                        ...($seed['active_ports'] !== null ? ['active_ports' => $seed['active_ports']] : []),
+                    ] : []),
                 ]);
             }
         });
@@ -158,8 +171,9 @@ final class QueueGraphCoordinator
         $sequenceOf = array_flip($graph->topologicalOrder());
 
         $maxFanOut = null;
+        $rootRunId = null;
 
-        $this->connection()->transaction(function () use ($runId, $graph, $sequenceOf, &$claimed, &$allTerminal, &$settled, &$finalized, &$compensationClaimed, &$settledTransitions, &$maxFanOut): void {
+        $this->connection()->transaction(function () use ($runId, $graph, $sequenceOf, &$claimed, &$allTerminal, &$settled, &$finalized, &$compensationClaimed, &$settledTransitions, &$maxFanOut, &$rootRunId): void {
             // Serialize advancement: two coordinators for the same run cannot
             // interleave readiness resolution + claiming.
             $runRow = $this->connection()->table('flow_runs')->where('id', $runId)->lockForUpdate()->first();
@@ -167,6 +181,7 @@ final class QueueGraphCoordinator
             // Limits come from the run row (written at start), never from
             // options held in memory: every coordinator pass sees the same budget.
             ['max_steps' => $maxSteps, 'max_fan_out' => $maxFanOut] = $this->limitsOf($runRow);
+            $rootRunId = is_object($runRow) && isset($runRow->root_run_id) && is_string($runRow->root_run_id) ? $runRow->root_run_id : null;
 
             /** @var array<string, NodeState> $states */
             $states = [];
@@ -364,7 +379,7 @@ final class QueueGraphCoordinator
             $this->resumeParentIfChild($runId);
         }
 
-        return new CoordinatorDecision($claimed, $allTerminal, $maxFanOut);
+        return new CoordinatorDecision($claimed, $allTerminal, $maxFanOut, $rootRunId);
     }
 
     /**

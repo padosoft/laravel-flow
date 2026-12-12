@@ -152,11 +152,11 @@ Plenty of tools cover *some* of this. None ship the whole set as one fluent, Lar
 ## See it: Laravel Flow Studio
 
 The package itself is **headless** — there is no embedded UI. The visual editor ships separately as
-[`padosoft/laravel-flow-studio`](https://github.com/padosoft/laravel-flow-studio) with the React package `@padosoft/flow-studio`:
+[`padosoft/laravel-flow-admin`](https://github.com/padosoft/laravel-flow-admin) 3.x (Laravel Flow Studio) with the React package `@padosoft/flow-studio`:
 drag-and-drop graph editing, nested AND/OR conditions, draft/publish with versions, dry-run and a run timeline
-with retry and rerun of a single node. It replaces the former `padosoft/laravel-flow-admin`, which is deprecated.
+with retry and rerun of a single node. It is the 3.0 major of `padosoft/laravel-flow-admin` (2.x was the Blade + Alpine admin panel).
 
-![Laravel Flow Studio](https://raw.githubusercontent.com/padosoft/laravel-flow-studio/main/docs/screenshots/studio.png)
+![Laravel Flow Studio](https://raw.githubusercontent.com/padosoft/laravel-flow-admin/main/docs/screenshots/studio.png)
 
 ---
 

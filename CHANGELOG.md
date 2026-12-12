@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
-## [3.0.0]
+## [3.0.0] — 2026-12-12
 
 3.0 is what a host application needs to run user-built automations on top of the graph engine: persisted definitions run by id, a host context (the tenant) carried into every job, per-run limits, preemptive timeouts, observability events, approval gates bound to approvers, a nested AND/OR conditions node, retries that never repeat a succeeded node, and pruning that keeps daily statistics. See [`docs/UPGRADE.md`](docs/UPGRADE.md#v2x--v30) before upgrading.
 

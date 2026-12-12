@@ -199,6 +199,8 @@ final class NodeExecutor
             $scope->runInput ?? [],
             $scope->executionContext ?? [],
             $scope->metadata ?? [],
+            '',
+            $scope?->maxFanOut,
         );
         // A node with no #[Retry] falls back to the executor-wide default
         // (laravel-flow.executor.default_tries/default_backoff_seconds/

@@ -71,6 +71,7 @@ final class NodeJob implements ShouldQueueAfterCommit
         public array $metadata = [],
         public ?string $runQueue = null,
         public bool $ownQueue = false,
+        public ?int $maxFanOut = null,
     ) {
         if ($queue !== null) {
             $this->onQueue($queue);
@@ -155,7 +156,7 @@ final class NodeJob implements ShouldQueueAfterCommit
                 $sequenceOf[$this->nodeId] ?? 0,
                 $store,
                 true,
-                new RunScope($this->input, $this->executionContext, $this->metadata, $this->runId),
+                new RunScope($this->input, $this->executionContext, $this->metadata, $this->runId, $this->maxFanOut),
             );
 
             // A node that paused on a timer (NodeResult::pausedUntil()) has its

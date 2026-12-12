@@ -8,6 +8,7 @@ use Closure;
 use DateTimeImmutable;
 use Padosoft\LaravelFlow\Broadcasting\GraphProgressBroadcaster;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
+use Padosoft\LaravelFlow\Exceptions\FlowLimitExceededException;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Executor\State\RunState;
 use Padosoft\LaravelFlow\FlowExecutionOptions;
@@ -67,7 +68,9 @@ final class GraphRunner
         $hasIncoming = NodeRouting::nodesWithIncoming($graph);
 
         $this->persistRunStarted($store, $graph, $runId, $definitionName, $input, $dryRun, $nodesTotal, $startedAt, $options, $executionContext, $pin);
-        $scope = new RunScope($input, $executionContext, $options->metadata, $runId);
+        $scope = new RunScope($input, $executionContext, $options->metadata, $runId, $options->maxFanOut);
+        $executedNodes = 0;
+        $limitHit = false;
 
         /** @var array<string, NodeState> $states */
         $states = [];
@@ -112,6 +115,20 @@ final class GraphRunner
                     continue;
                 }
 
+                if ($options->maxSteps !== null && $executedNodes >= $options->maxSteps) {
+                    // The run reached its step budget: this node is refused
+                    // (failed, never executed) and poison blocks what depends on it.
+                    $limit = new FlowLimitExceededException(FlowLimitExceededException::MAX_STEPS, $options->maxSteps);
+                    $states[$id] = NodeState::Failed;
+                    $errors[$id] = $limit->getMessage();
+                    $limitHit = true;
+                    $this->persistLimitRefused($store, $runId, $node->type, $id, $sequenceOf[$id] ?? null, $limit);
+                    $progressed = true;
+
+                    continue;
+                }
+
+                $executedNodes++;
                 $node = NodeRouting::seedRootInput($node, ! isset($hasIncoming[$id]), $input);
 
                 $execution = $this->executor->execute(
@@ -153,7 +170,7 @@ final class GraphRunner
             }
         }
 
-        $runState = RunRollup::state($graph, $states);
+        $runState = RunRollup::withLimitHit(RunRollup::state($graph, $states), $limitHit);
 
         // Persist the terminal state BEFORE compensation — v1's order, and the
         // same order as the queued coordinator's finalizeRun: finished_at /
@@ -264,6 +281,25 @@ final class GraphRunner
         }
 
         $store->runs()->create($attributes);
+    }
+
+    private function persistLimitRefused(?FlowStore $store, string $runId, string $nodeType, string $nodeId, ?int $sequence, FlowLimitExceededException $limit): void
+    {
+        if ($store === null) {
+            return;
+        }
+
+        $now = ($this->clock)();
+        $store->runNodes()->createOrUpdate($runId, $nodeId, [
+            'node_type' => $nodeType,
+            'sequence' => $sequence,
+            'status' => NodeState::Failed->value,
+            'dry_run_skipped' => false,
+            'error_class' => $limit::class,
+            'error_message' => $limit->getMessage(),
+            'started_at' => $now,
+            'finished_at' => $now,
+        ]);
     }
 
     private function persistBlocked(?FlowStore $store, string $runId, GraphDefinition $graph, string $nodeId, ?int $sequence, bool $dryRun): void

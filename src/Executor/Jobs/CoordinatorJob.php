@@ -85,6 +85,7 @@ final class CoordinatorJob implements ShouldQueueAfterCommit
                     metadata: $this->metadata,
                     runQueue: $this->queue,
                     ownQueue: $ownQueue !== null,
+                    maxFanOut: $decision->maxFanOut,
                 ));
                 $dispatched++;
             }

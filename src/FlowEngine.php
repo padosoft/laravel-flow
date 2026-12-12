@@ -12,6 +12,7 @@ use Illuminate\Contracts\Bus\Dispatcher as BusDispatcher;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Concurrency\Driver as ConcurrencyDriver;
+use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Database\QueryException;
@@ -282,7 +283,7 @@ class FlowEngine
      */
     public function runGraph(GraphDefinition $graph, array $input, ?FlowExecutionOptions $options = null, string $definitionName = 'graph'): GraphRunResult
     {
-        return $this->graphRunner()->run($graph, $input, $options, false, $definitionName, $this->contextResolver()->capture());
+        return $this->graphRunner()->run($graph, $input, $this->withConfiguredLimits($options), false, $definitionName, $this->contextResolver()->capture());
     }
 
     /**
@@ -292,7 +293,22 @@ class FlowEngine
      */
     public function dryRunGraph(GraphDefinition $graph, array $input, ?FlowExecutionOptions $options = null, string $definitionName = 'graph'): GraphRunResult
     {
-        return $this->graphRunner()->run($graph, $input, $options, true, $definitionName, $this->contextResolver()->capture());
+        return $this->graphRunner()->run($graph, $input, $this->withConfiguredLimits($options), true, $definitionName, $this->contextResolver()->capture());
+    }
+
+    /**
+     * Fill the limits the caller left unset from `laravel-flow.limits.*`.
+     */
+    private function withConfiguredLimits(?FlowExecutionOptions $options): FlowExecutionOptions
+    {
+        /** @var ConfigRepository $config */
+        $config = $this->container->make(ConfigRepository::class);
+        $positive = static fn (mixed $value): ?int => is_numeric($value) && (int) $value >= 1 ? (int) $value : null;
+
+        return ($options ?? new FlowExecutionOptions)->withLimitDefaults(
+            $positive($config->get('laravel-flow.limits.max_steps')),
+            $positive($config->get('laravel-flow.limits.max_fan_out')),
+        );
     }
 
     private function contextResolver(): ExecutionContextResolver
@@ -353,7 +369,7 @@ class FlowEngine
     {
         [$stored, $graph] = $this->resolveStoredDefinition($definitionId, $version);
 
-        return $this->graphRunner()->run($graph, $input, $options, false, $stored->name, $this->contextResolver()->capture(), new DefinitionPin($stored->version, $stored->checksum));
+        return $this->graphRunner()->run($graph, $input, $this->withConfiguredLimits($options), false, $stored->name, $this->contextResolver()->capture(), new DefinitionPin($stored->version, $stored->checksum));
     }
 
     /**
@@ -366,7 +382,7 @@ class FlowEngine
     {
         [$stored, $graph] = $this->resolveStoredDefinition($definitionId, $version);
 
-        return $this->graphRunner()->run($graph, $input, $options, true, $stored->name, $this->contextResolver()->capture());
+        return $this->graphRunner()->run($graph, $input, $this->withConfiguredLimits($options), true, $stored->name, $this->contextResolver()->capture());
     }
 
     /**
@@ -404,7 +420,7 @@ class FlowEngine
             throw new FlowExecutionException('Queued graph execution requires persistence to be enabled.');
         }
 
-        $options ??= new FlowExecutionOptions;
+        $options = $this->withConfiguredLimits($options);
         $executionContext = $this->contextResolver()->capture();
 
         /** @var QueueGraphCoordinator $coordinator */

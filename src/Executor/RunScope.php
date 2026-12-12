@@ -26,5 +26,6 @@ final readonly class RunScope
         public array $executionContext = [],
         public array $metadata = [],
         public ?string $rootRunId = null,
+        public ?int $maxFanOut = null,
     ) {}
 }

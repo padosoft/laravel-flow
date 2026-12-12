@@ -12,6 +12,7 @@ use Illuminate\Database\ConnectionResolverInterface;
 use Padosoft\LaravelFlow\Broadcasting\GraphProgressBroadcaster;
 use Padosoft\LaravelFlow\Contracts\BranchAwareRunNodeRepository;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
+use Padosoft\LaravelFlow\Exceptions\FlowLimitExceededException;
 use Padosoft\LaravelFlow\Executor\Jobs\CoordinatorJob;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Executor\State\RunState;
@@ -153,10 +154,16 @@ final class QueueGraphCoordinator
         $settledTransitions = [];
         $sequenceOf = array_flip($graph->topologicalOrder());
 
-        $this->connection()->transaction(function () use ($runId, $graph, $sequenceOf, &$claimed, &$allTerminal, &$settled, &$finalized, &$compensationClaimed, &$settledTransitions): void {
+        $maxFanOut = null;
+
+        $this->connection()->transaction(function () use ($runId, $graph, $sequenceOf, &$claimed, &$allTerminal, &$settled, &$finalized, &$compensationClaimed, &$settledTransitions, &$maxFanOut): void {
             // Serialize advancement: two coordinators for the same run cannot
             // interleave readiness resolution + claiming.
-            $this->connection()->table('flow_runs')->where('id', $runId)->lockForUpdate()->first();
+            $runRow = $this->connection()->table('flow_runs')->where('id', $runId)->lockForUpdate()->first();
+
+            // Limits come from the run row (written at start), never from
+            // options held in memory: every coordinator pass sees the same budget.
+            ['max_steps' => $maxSteps, 'max_fan_out' => $maxFanOut] = $this->limitsOf($runRow);
 
             /** @var array<string, NodeState> $states */
             $states = [];
@@ -227,11 +234,34 @@ final class QueueGraphCoordinator
                     continue;
                 }
 
+                $executed = 0;
+                foreach ($states as $state) {
+                    if (! in_array($state, [NodeState::Pending, NodeState::Blocked, NodeState::Skipped], true)) {
+                        $executed++;
+                    }
+                }
+
+                $refused = false;
+
                 foreach ($decision->ready as $id) {
+                    if ($maxSteps !== null && $executed >= $maxSteps) {
+                        // Step budget spent: refuse the node (failed, never
+                        // claimed) and loop so poison blocks its dependants.
+                        $this->refuseForLimit($runId, $graph, $id, $sequenceOf[$id] ?? null, $maxSteps);
+                        $refused = true;
+
+                        continue;
+                    }
+
                     if ($this->store->runNodes()->claim($runId, $id, ($this->clock)())) {
                         $claimed[] = $id;
                         $states[$id] = NodeState::Running;
+                        $executed++;
                     }
+                }
+
+                if ($refused && $claimed === []) {
+                    continue;
                 }
 
                 $allTerminal = $decision->allTerminal;
@@ -325,7 +355,7 @@ final class QueueGraphCoordinator
             $this->resumeParentIfChild($runId);
         }
 
-        return new CoordinatorDecision($claimed, $allTerminal);
+        return new CoordinatorDecision($claimed, $allTerminal, $maxFanOut);
     }
 
     /**
@@ -443,6 +473,40 @@ final class QueueGraphCoordinator
      * finalized it; false on the idempotent no-op (already terminal) so a
      * duplicate coordinator does not re-drive the parent join.
      */
+    /**
+     * @return array{max_steps: int|null, max_fan_out: int|null}
+     */
+    private function limitsOf(?object $runRow): array
+    {
+        $raw = $runRow->limits ?? null;
+        $limits = is_string($raw) ? json_decode($raw, true) : (is_array($raw) ? $raw : null);
+        $limits = is_array($limits) ? $limits : [];
+        $positive = static fn (mixed $value): ?int => is_int($value) && $value >= 1 ? $value : null;
+
+        return [
+            'max_steps' => $positive($limits['max_steps'] ?? null),
+            'max_fan_out' => $positive($limits['max_fan_out'] ?? null),
+        ];
+    }
+
+    private function refuseForLimit(string $runId, GraphDefinition $graph, string $nodeId, ?int $sequence, int $maxSteps): void
+    {
+        $node = $graph->node($nodeId);
+        $limit = new FlowLimitExceededException(FlowLimitExceededException::MAX_STEPS, $maxSteps);
+        $now = ($this->clock)();
+
+        $this->store->runNodes()->createOrUpdate($runId, $nodeId, [
+            'node_type' => $node->type ?? '',
+            'sequence' => $sequence,
+            'status' => NodeState::Failed->value,
+            'dry_run_skipped' => false,
+            'error_class' => $limit::class,
+            'error_message' => $limit->getMessage(),
+            'started_at' => $now,
+            'finished_at' => $now,
+        ]);
+    }
+
     private function finalizeRun(string $runId, GraphDefinition $graph): bool
     {
         $run = $this->store->runs()->find($runId);
@@ -464,15 +528,18 @@ final class QueueGraphCoordinator
         /** @var array<string, mixed> $output */
         $output = [];
 
+        $limitHit = false;
+
         foreach ($nodes as $row) {
             $states[(string) $row->node_id] = NodeState::from((string) $row->status);
+            $limitHit = $limitHit || $row->error_class === FlowLimitExceededException::class;
 
             if ($row->status === NodeState::Succeeded->value && is_array($row->outputs)) {
                 $output[(string) $row->node_id] = $row->outputs;
             }
         }
 
-        $runState = RunRollup::state($graph, $states);
+        $runState = RunRollup::withLimitHit(RunRollup::state($graph, $states), $limitHit);
         $counters = RunRollup::counters($states);
 
         // The aggregate snapshot broadcasts AFTER this transaction commits (see

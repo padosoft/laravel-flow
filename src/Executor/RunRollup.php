@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Padosoft\LaravelFlow\Executor;
 
+use Padosoft\LaravelFlow\Exceptions\FlowLimitExceededException;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Executor\State\RunState;
 use Padosoft\LaravelFlow\Graph\GraphDefinition;
@@ -18,6 +19,15 @@ use Padosoft\LaravelFlow\Graph\GraphDefinition;
  */
 final class RunRollup
 {
+    /**
+     * A run stopped by one of its limits ({@see FlowLimitExceededException})
+     * failed, even when some nodes succeeded before the limit.
+     */
+    public static function withLimitHit(RunState $state, bool $limitHit): RunState
+    {
+        return $limitHit && $state === RunState::PartiallySucceeded ? RunState::Failed : $state;
+    }
+
     /**
      * @param  array<string, NodeState>  $states
      */

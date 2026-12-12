@@ -98,6 +98,23 @@ final readonly class FlowExecutionOptions
     }
 
     /**
+     * A copy whose unset limits take the given defaults (explicit values win).
+     */
+    public function withLimitDefaults(?int $maxSteps, ?int $maxFanOut): self
+    {
+        return new self(
+            $this->correlationId,
+            $this->idempotencyKey,
+            $this->replayedFromRunId,
+            $this->subject,
+            $this->maxSteps ?? $maxSteps,
+            $this->maxFanOut ?? $maxFanOut,
+            $this->metadata,
+            $this->queue,
+        );
+    }
+
+    /**
      * The limits as persisted on `flow_runs.limits`, or null when none is set.
      *
      * @return array{max_steps: int|null, max_fan_out: int|null}|null

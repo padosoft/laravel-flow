@@ -28,7 +28,8 @@ final class NodeContext
      * {@see FlowExecutionOptions::$metadata}, and
      * `$idempotencyKey` a key that stays identical for this node across the
      * original run and every retry of it — use it to make side effects
-     * idempotent.
+     * idempotent. `$maxFanOut` is the run's fan-out limit (null = none),
+     * enforced by the foreach/map control nodes.
      *
      * @param  array<string, mixed>  $inputs
      * @param  array<string, mixed>  $runInput
@@ -46,5 +47,6 @@ final class NodeContext
         public readonly array $executionContext = [],
         public readonly array $metadata = [],
         public readonly string $idempotencyKey = '',
+        public readonly ?int $maxFanOut = null,
     ) {}
 }

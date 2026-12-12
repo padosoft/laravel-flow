@@ -39,6 +39,22 @@ return [
     */
     'context_resolver' => NullContextResolver::class,
 
+    /*
+    |--------------------------------------------------------------------------
+    | Run limits
+    |--------------------------------------------------------------------------
+    |
+    | Defaults for FlowExecutionOptions::$maxSteps (nodes executed per run) and
+    | $maxFanOut (items a single foreach/map node may fan out to). Null = no
+    | limit. Options passed to a run win over these values; the effective
+    | limits are stored on flow_runs.limits.
+    |
+    */
+    'limits' => [
+        'max_steps' => ($maxSteps = env('LARAVEL_FLOW_MAX_STEPS')) !== null ? (int) $maxSteps : null,
+        'max_fan_out' => ($maxFanOut = env('LARAVEL_FLOW_MAX_FAN_OUT')) !== null ? (int) $maxFanOut : null,
+    ],
+
     'persistence' => [
         'enabled' => env('LARAVEL_FLOW_PERSISTENCE_ENABLED', false),
 

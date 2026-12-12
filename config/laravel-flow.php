@@ -313,6 +313,10 @@ return [
     'executor' => [
         'coordinator_timeout_seconds' => (int) env('LARAVEL_FLOW_EXECUTOR_COORDINATOR_TIMEOUT', 120),
         'node_timeout_seconds' => (int) env('LARAVEL_FLOW_EXECUTOR_NODE_TIMEOUT', 300),
+        // Interrupt a queued node attempt with SIGALRM at its timeout (needs
+        // ext-pcntl). Off, or without pcntl, the timeout is checked when the
+        // attempt returns. Either way the node ends `timed_out`.
+        'preemptive_timeout' => (bool) env('LARAVEL_FLOW_EXECUTOR_PREEMPTIVE_TIMEOUT', true),
         // Queued-graph node lock. Null keys inherit the v1 `queue.*` lock config
         // (which itself falls back to cache.default / sane TTLs), so configuring
         // `queue.lock_store` covers queued graphs too; set these only to override.

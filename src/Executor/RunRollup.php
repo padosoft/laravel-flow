@@ -44,7 +44,7 @@ final class RunRollup
             match (true) {
                 $state === NodeState::Succeeded => $succeeded++,
                 $state === NodeState::Paused => $paused++,
-                in_array($state, [NodeState::Failed, NodeState::Blocked, NodeState::InvalidInput, NodeState::DeadLetter], true) => $poisoned++,
+                $state->isFailure() => $poisoned++,
                 $state === NodeState::Skipped => null,
                 default => $nonTerminal++,
             };
@@ -73,7 +73,7 @@ final class RunRollup
         foreach ($states as $state) {
             if ($state === NodeState::Succeeded || $state === NodeState::Skipped) {
                 $completed++;
-            } elseif (in_array($state, [NodeState::Failed, NodeState::Blocked, NodeState::InvalidInput, NodeState::DeadLetter], true)) {
+            } elseif ($state->isFailure()) {
                 $failed++;
             }
         }

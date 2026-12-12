@@ -35,22 +35,32 @@ enum NodeState: string
     case Blocked = 'blocked';
     case InvalidInput = 'invalid_input';
     case DeadLetter = 'dead_letter';
+    case TimedOut = 'timed_out';
 
     public function isTerminal(): bool
     {
         return match ($this) {
-            self::Succeeded, self::Failed, self::Skipped, self::Blocked, self::InvalidInput, self::DeadLetter => true,
+            self::Succeeded, self::Failed, self::Skipped, self::Blocked, self::InvalidInput, self::DeadLetter, self::TimedOut => true,
             self::Pending, self::Running, self::Paused => false,
         };
+    }
+
+    /**
+     * A terminal failure: it poisons downstream nodes and rolls the run up as failed.
+     */
+    public function isFailure(): bool
+    {
+        return in_array($this, [self::Failed, self::Blocked, self::InvalidInput, self::DeadLetter, self::TimedOut], true);
     }
 
     public function canTransitionTo(self $to): bool
     {
         return match ($this) {
             self::Pending => in_array($to, [self::Running, self::Skipped, self::Blocked, self::InvalidInput], true),
-            self::Running => in_array($to, [self::Paused, self::Succeeded, self::Failed, self::DeadLetter], true),
+            self::Running => in_array($to, [self::Paused, self::Succeeded, self::Failed, self::DeadLetter, self::TimedOut], true),
             self::Paused => in_array($to, [self::Running, self::Failed], true), // resume / reject
             self::Failed => in_array($to, [self::Running, self::DeadLetter], true), // optional retry / give up
+            self::TimedOut => $to === self::Running, // retry
             self::Succeeded, self::Skipped, self::Blocked, self::InvalidInput, self::DeadLetter => false, // terminal, no further transitions at all
         };
     }

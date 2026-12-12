@@ -18,6 +18,7 @@ use Padosoft\LaravelFlow\Executor\Nodes\ApprovalGateNode;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Graph\Connection;
 use Padosoft\LaravelFlow\Graph\GraphNode;
+use Padosoft\LaravelFlow\Node\DeclaresTimeout;
 use Padosoft\LaravelFlow\Node\FlowNodeHandler;
 use Padosoft\LaravelFlow\Node\NodeContext;
 use Padosoft\LaravelFlow\Node\NodeResult;
@@ -59,6 +60,11 @@ final class NodeExecutor
         // max_inline_delay_seconds). 0 = never sleep: any real wait fails the
         // node, telling the caller to run it queued.
         private readonly int $maxInlineDelaySeconds = 0,
+        // Interrupt a QUEUED node attempt with SIGALRM when its timeout is up
+        // (needs ext-pcntl; laravel-flow.executor.preemptive_timeout). Off, or
+        // without pcntl, or on the synchronous runner, the timeout is checked
+        // cooperatively when the attempt returns.
+        private readonly bool $preemptiveTimeouts = true,
     ) {}
 
     /**
@@ -216,7 +222,7 @@ final class NodeExecutor
         while (true) {
             $attemptStartedAt = ($this->clock)();
             $attempts++;
-            $result = $this->runAttempt($resolved->handler, $context, $policy, $attemptStartedAt);
+            $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $attemptStartedAt);
 
             // A success/paused/skipped attempt, or an exhausted retry budget,
             // is terminal. `Failed -> Running` retry re-entry stays inline.
@@ -229,7 +235,9 @@ final class NodeExecutor
             if ($policy->isExhausted($attempts)) {
                 // Dead-letter only when a real retry budget (tries > 1) was
                 // exhausted; a single-attempt node that fails is just Failed.
-                $state = $policy->tries() > 1 ? NodeState::DeadLetter : $this->stateFor($result);
+                $state = $policy->tries() > 1 && ! $result->error instanceof NodeTimeoutException
+                    ? NodeState::DeadLetter
+                    : $this->stateFor($result);
 
                 break;
             }
@@ -403,28 +411,113 @@ final class NodeExecutor
     }
 
     /**
-     * Run one attempt. A throwing handler becomes a failed result; a
-     * successful attempt that overran `timeout` seconds is treated as failed
-     * (post-hoc wall-clock check — the synchronous runner cannot preempt; true
-     * preemptive timeout is a queue-worker concern).
+     * Effective per-attempt timeout in seconds (0 = none):
+     * {@see DeclaresTimeout} > config.retry.timeout > #[Retry(timeout:)] >
+     * executor.node_timeout_seconds (the last three are already merged into
+     * the policy).
      */
-    private function runAttempt(FlowNodeHandler $handler, NodeContext $context, RetryPolicy $policy, DateTimeImmutable $attemptStartedAt): NodeResult
+    private function timeoutFor(FlowNodeHandler $handler, RetryPolicy $policy): int
     {
+        if ($handler instanceof DeclaresTimeout) {
+            return max(0, $handler->timeoutSeconds());
+        }
+
+        return $policy->timeout();
+    }
+
+    /**
+     * Run one attempt. A throwing handler becomes a failed result. A queued
+     * attempt with a timeout is interrupted by SIGALRM when pcntl is
+     * available; otherwise a successful attempt that overran the timeout is
+     * turned into a failure after the fact (cooperative check).
+     */
+    private function runAttempt(FlowNodeHandler $handler, NodeContext $context, int $timeout, DateTimeImmutable $attemptStartedAt): NodeResult
+    {
+        if ($timeout > 0 && $context->queued && $this->preemptiveTimeouts && function_exists('pcntl_alarm') && function_exists('pcntl_signal_get_handler')) {
+            return $this->runWithAlarm($handler, $context, $timeout);
+        }
+
         try {
             $result = $handler->execute($context);
         } catch (Throwable $e) {
             return NodeResult::failed($e);
         }
 
-        if ($policy->timeout() > 0 && $result->success) {
+        if ($timeout > 0 && $result->success) {
             $elapsed = (float) ($this->clock)()->format('U.u') - (float) $attemptStartedAt->format('U.u');
 
-            if ($elapsed > $policy->timeout()) {
-                return NodeResult::failed(new NodeTimeoutException(sprintf('Node exceeded its %d second timeout.', $policy->timeout())));
+            if ($elapsed > $timeout) {
+                return NodeResult::failed(new NodeTimeoutException($timeout));
             }
         }
 
         return $result;
+    }
+
+    /**
+     * Preemptive timeout. The queue worker already uses SIGALRM for its own
+     * `--timeout`: its handler and remaining alarm are saved, the alarm is
+     * armed for whichever deadline comes first, and both are put back in
+     * `finally` (the worker's alarm minus the time spent here). When the
+     * worker's deadline is the earlier one, its own handler is invoked.
+     */
+    /**
+     * Hand a signal on to a previously installed handler (e.g. the queue
+     * worker's own timeout handler), which receives the signal number and info.
+     *
+     * @param  callable(int, mixed): mixed  $handler
+     */
+    private static function forwardSignal(callable $handler, int $signal, mixed $info): void
+    {
+        $handler($signal, $info);
+    }
+
+    private function runWithAlarm(FlowNodeHandler $handler, NodeContext $context, int $timeout): NodeResult
+    {
+        $previousHandler = pcntl_signal_get_handler(SIGALRM);
+        $previousAsync = pcntl_async_signals(true);
+        $previousAlarm = pcntl_alarm(0);
+        $startedAt = hrtime(true);
+        $workerFirst = $previousAlarm > 0 && $previousAlarm < $timeout;
+
+        $workerPending = $workerFirst;
+
+        pcntl_signal(SIGALRM, static function (int $signal, mixed $info = null) use ($timeout, $startedAt, $previousHandler, &$workerPending): void {
+            if ($workerPending) {
+                // The worker's deadline came first: let its handler act, then
+                // arm the rest of this node's own timeout.
+                $workerPending = false;
+
+                if (is_callable($previousHandler)) {
+                    self::forwardSignal($previousHandler, $signal, $info);
+                }
+
+                $elapsed = (int) floor((hrtime(true) - $startedAt) / 1_000_000_000);
+                pcntl_alarm(max(1, $timeout - $elapsed));
+
+                return;
+            }
+
+            throw new NodeTimeoutException($timeout);
+        });
+        pcntl_alarm($workerFirst ? $previousAlarm : $timeout);
+
+        try {
+            return $handler->execute($context);
+        } catch (Throwable $e) {
+            return NodeResult::failed($e);
+        } finally {
+            pcntl_alarm(0);
+            pcntl_signal(SIGALRM, $previousHandler);
+            pcntl_async_signals($previousAsync);
+
+            // Re-arm the worker's alarm with what is left of it, unless it
+            // already fired (and its handler ran) while this node was running.
+            if ($previousAlarm > 0 && (! $workerFirst || $workerPending)) {
+                $elapsed = (int) floor((hrtime(true) - $startedAt) / 1_000_000_000);
+                pcntl_alarm(max(1, $previousAlarm - $elapsed));
+            }
+        }
     }
 
     /**
@@ -444,7 +537,7 @@ final class NodeExecutor
         }
 
         if (! $result->success) {
-            return NodeState::Failed;
+            return $result->error instanceof NodeTimeoutException ? NodeState::TimedOut : NodeState::Failed;
         }
 
         return $result->dryRunSkipped ? NodeState::Skipped : NodeState::Succeeded;

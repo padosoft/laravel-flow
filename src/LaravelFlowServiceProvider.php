@@ -322,6 +322,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
                 $this->executorDefaultRetry($app),
                 $app->make(GraphProgressBroadcaster::class),
                 max(0, (int) $app->make(ConfigRepository::class)->get('laravel-flow.executor.max_inline_delay_seconds', 5)),
+                (bool) $app->make(ConfigRepository::class)->get('laravel-flow.executor.preemptive_timeout', true),
             );
         });
         $this->app->bind(GraphSaga::class, function (Container $app): GraphSaga {

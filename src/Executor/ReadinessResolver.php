@@ -66,7 +66,7 @@ final class ReadinessResolver
             $allDead = isset($incoming[$id]);
             foreach ($incoming[$id] ?? [] as $wire) {
                 $predecessorState = $stateOf($wire->sourceNodeId);
-                if (in_array($predecessorState, [NodeState::Failed, NodeState::Blocked, NodeState::InvalidInput, NodeState::DeadLetter], true)) {
+                if ($predecessorState->isFailure()) {
                     $anyPoisoned = true;
                     $allDead = false;
                 } elseif (! in_array($predecessorState, [NodeState::Succeeded, NodeState::Skipped], true)) {

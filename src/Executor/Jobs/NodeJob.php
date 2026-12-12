@@ -23,6 +23,7 @@ use Padosoft\LaravelFlow\Executor\RunScope;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Graph\GraphDefinition;
 use Padosoft\LaravelFlow\Graph\GraphNode;
+use Padosoft\LaravelFlow\Node\DeclaresQueue;
 use RuntimeException;
 use Throwable;
 
@@ -54,6 +55,7 @@ final class NodeJob implements ShouldQueueAfterCommit
      * @param  array<string, mixed>  $input
      * @param  array<string, mixed>  $executionContext  host context captured when the run started; restored before any query
      * @param  array<string, mixed>  $metadata
+     * @param  string|null  $runQueue  the run's queue, used for the coordinator and timer jobs when this node job runs on a queue of its own ({@see DeclaresQueue})
      */
     public function __construct(
         public string $runId,
@@ -67,6 +69,8 @@ final class NodeJob implements ShouldQueueAfterCommit
         public int $lockRetrySeconds = 30,
         public array $executionContext = [],
         public array $metadata = [],
+        public ?string $runQueue = null,
+        public bool $ownQueue = false,
     ) {
         if ($queue !== null) {
             $this->onQueue($queue);
@@ -168,6 +172,15 @@ final class NodeJob implements ShouldQueueAfterCommit
         }
     }
 
+    /**
+     * The run's queue: coordinator and timer jobs go back there even when this
+     * node job ran on a queue of its own.
+     */
+    private function runQueue(): ?string
+    {
+        return $this->ownQueue ? $this->runQueue : $this->queue;
+    }
+
     public function lockKey(): string
     {
         return 'laravel-flow:node:'.$this->runId.':'.$this->nodeId;
@@ -189,7 +202,7 @@ final class NodeJob implements ShouldQueueAfterCommit
         $cap = max(1, (int) $config->get('laravel-flow.executor.timer_max_job_delay_seconds', 900));
 
         try {
-            $bus->dispatch((new ResumeTimerJob($this->runId, $this->nodeId, $this->queue, $this->executionContext))->delay(min($remaining, $cap)));
+            $bus->dispatch((new ResumeTimerJob($this->runId, $this->nodeId, $this->runQueue(), $this->executionContext))->delay(min($remaining, $cap)));
         } catch (Throwable $e) {
             // Exception CLASS and code only — a queue/DB exception message can
             // embed the payload.
@@ -253,7 +266,7 @@ final class NodeJob implements ShouldQueueAfterCommit
             graph: $this->graph,
             definitionName: $this->definitionName,
             input: $this->input,
-            queue: $this->queue,
+            queue: $this->runQueue(),
             lockStore: $this->lockStore,
             lockSeconds: $this->lockSeconds,
             lockRetrySeconds: $this->lockRetrySeconds,

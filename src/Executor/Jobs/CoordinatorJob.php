@@ -10,8 +10,10 @@ use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Queue\ShouldQueueAfterCommit;
 use Illuminate\Queue\InteractsWithQueue;
 use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
+use Padosoft\LaravelFlow\Executor\NodeResolver;
 use Padosoft\LaravelFlow\Executor\QueueGraphCoordinator;
 use Padosoft\LaravelFlow\Graph\GraphDefinition;
+use Padosoft\LaravelFlow\Node\DeclaresQueue;
 use Throwable;
 
 /**
@@ -57,29 +59,32 @@ final class CoordinatorJob implements ShouldQueueAfterCommit
         // Restore the host context (tenant) BEFORE resolving anything that may
         // touch the database: the run row lives in the context's database.
         $context->restore($this->executionContext, function () use ($container): void {
-            $this->advance($container->make(QueueGraphCoordinator::class), $container->make(BusDispatcher::class));
+            $this->advance($container->make(QueueGraphCoordinator::class), $container->make(BusDispatcher::class), $container->make(NodeResolver::class));
         });
     }
 
-    private function advance(QueueGraphCoordinator $coordinator, BusDispatcher $bus): void
+    private function advance(QueueGraphCoordinator $coordinator, BusDispatcher $bus, NodeResolver $resolver): void
     {
         $decision = $coordinator->advance($this->runId, $this->graph);
         $dispatched = 0;
 
         try {
             foreach ($decision->claimed as $nodeId) {
+                $ownQueue = $this->nodeQueue($resolver, $nodeId);
                 $bus->dispatch(new NodeJob(
                     runId: $this->runId,
                     nodeId: $nodeId,
                     graph: $this->graph,
                     definitionName: $this->definitionName,
                     input: $this->input,
-                    queue: $this->queue,
+                    queue: $ownQueue ?? $this->queue,
                     lockStore: $this->lockStore,
                     lockSeconds: $this->lockSeconds,
                     lockRetrySeconds: $this->lockRetrySeconds,
                     executionContext: $this->executionContext,
                     metadata: $this->metadata,
+                    runQueue: $this->queue,
+                    ownQueue: $ownQueue !== null,
                 ));
                 $dispatched++;
             }
@@ -94,5 +99,33 @@ final class CoordinatorJob implements ShouldQueueAfterCommit
 
             throw $e;
         }
+    }
+
+    /**
+     * The queue a node handler asks for via {@see DeclaresQueue}, or null for
+     * the run's queue. A node that cannot be resolved here falls back to the
+     * run's queue; its node job records the resolution failure.
+     */
+    private function nodeQueue(NodeResolver $resolver, string $nodeId): ?string
+    {
+        $node = $this->graph->node($nodeId);
+
+        if ($node === null) {
+            return null;
+        }
+
+        try {
+            $handler = $resolver->resolve($node)->handler;
+        } catch (Throwable) {
+            return null;
+        }
+
+        if (! $handler instanceof DeclaresQueue) {
+            return null;
+        }
+
+        $queue = $handler->queue();
+
+        return is_string($queue) && trim($queue) !== '' ? trim($queue) : null;
     }
 }

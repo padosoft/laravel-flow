@@ -15,8 +15,18 @@ use RuntimeException;
  */
 final class DefinitionNotFoundException extends RuntimeException
 {
-    public function __construct(public readonly string $name, public readonly int $version)
+    public function __construct(public readonly string $name, public readonly int $version, ?string $message = null)
     {
-        parent::__construct("Flow definition [{$name}] version [{$version}] was not found.");
+        parent::__construct($message ?? "Flow definition [{$name}] version [{$version}] was not found.");
+    }
+
+    public static function forId(int $id): self
+    {
+        return new self('', 0, "Flow definition row [{$id}] was not found.");
+    }
+
+    public static function noPublishedVersion(string $name): self
+    {
+        return new self($name, 0, "Flow definition [{$name}] has no published version.");
     }
 }

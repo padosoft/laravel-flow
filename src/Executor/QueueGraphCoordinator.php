@@ -72,13 +72,14 @@ final class QueueGraphCoordinator
         ?FlowExecutionOptions $options,
         string $definitionName,
         array $executionContext = [],
+        ?DefinitionPin $pin = null,
     ): string {
         $options ??= new FlowExecutionOptions;
         $runId = $this->generateId();
         $startedAt = ($this->clock)();
         $sequenceOf = array_flip($graph->topologicalOrder());
 
-        $this->connection()->transaction(function () use ($graph, $runId, $definitionName, $input, $options, $startedAt, $sequenceOf, $executionContext): void {
+        $this->connection()->transaction(function () use ($graph, $runId, $definitionName, $input, $options, $startedAt, $sequenceOf, $executionContext, $pin): void {
             $attributes = [
                 'id' => $runId,
                 'definition_name' => $definitionName,
@@ -104,6 +105,11 @@ final class QueueGraphCoordinator
 
             if ($options->replayedFromRunId !== null) {
                 $attributes['replayed_from_run_id'] = $options->replayedFromRunId;
+            }
+
+            if ($pin !== null) {
+                $attributes['definition_version'] = $pin->version;
+                $attributes['definition_checksum'] = $pin->checksum;
             }
 
             $this->store->runs()->create($attributes);

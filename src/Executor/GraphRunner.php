@@ -50,6 +50,7 @@ final class GraphRunner
         bool $dryRun = false,
         string $definitionName = 'graph',
         array $executionContext = [],
+        ?DefinitionPin $pin = null,
     ): GraphRunResult {
         $options ??= new FlowExecutionOptions;
         $store = $dryRun ? null : $this->store;
@@ -65,7 +66,7 @@ final class GraphRunner
         // port (the router only reads config for ports the node actually has).
         $hasIncoming = NodeRouting::nodesWithIncoming($graph);
 
-        $this->persistRunStarted($store, $graph, $runId, $definitionName, $input, $dryRun, $nodesTotal, $startedAt, $options, $executionContext);
+        $this->persistRunStarted($store, $graph, $runId, $definitionName, $input, $dryRun, $nodesTotal, $startedAt, $options, $executionContext, $pin);
         $scope = new RunScope($input, $executionContext, $options->metadata, $runId);
 
         /** @var array<string, NodeState> $states */
@@ -219,6 +220,7 @@ final class GraphRunner
         DateTimeImmutable $startedAt,
         FlowExecutionOptions $options,
         array $executionContext,
+        ?DefinitionPin $pin,
     ): void {
         if ($store === null) {
             return;
@@ -254,6 +256,11 @@ final class GraphRunner
 
         if ($options->replayedFromRunId !== null) {
             $attributes['replayed_from_run_id'] = $options->replayedFromRunId;
+        }
+
+        if ($pin !== null) {
+            $attributes['definition_version'] = $pin->version;
+            $attributes['definition_checksum'] = $pin->checksum;
         }
 
         $store->runs()->create($attributes);

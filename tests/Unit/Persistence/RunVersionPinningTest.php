@@ -171,6 +171,11 @@ final class RunVersionPinningTest extends PersistenceTestCase
                     return $this->inner->createDraft($name, $graph);
                 }
 
+                public function findById(int $id): StoredDefinition
+                {
+                    return $this->inner->findById($id);
+                }
+
                 public function find(string $name, int $version): StoredDefinition
                 {
                     return $this->inner->find($name, $version);
@@ -270,6 +275,11 @@ final class RunVersionPinningTest extends PersistenceTestCase
                 public function createDraft(string $name, GraphDefinition $graph): StoredDefinition
                 {
                     return $this->inner->createDraft($name, $graph);
+                }
+
+                public function findById(int $id): StoredDefinition
+                {
+                    return $this->inner->findById($id);
                 }
 
                 public function find(string $name, int $version): StoredDefinition

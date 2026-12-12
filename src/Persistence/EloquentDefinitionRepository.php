@@ -155,6 +155,17 @@ final class EloquentDefinitionRepository implements DefinitionRepository
         return $this->toStoredDefinition($this->findModel($name, $version));
     }
 
+    public function findById(int $id): StoredDefinition
+    {
+        $model = $this->newModel()->newQuery()->whereKey($id)->first();
+
+        if (! ($model instanceof FlowDefinitionRecord)) {
+            throw DefinitionNotFoundException::forId($id);
+        }
+
+        return $this->toStoredDefinition($model);
+    }
+
     public function latest(string $name, ?string $status = null): ?StoredDefinition
     {
         $query = $this->newModel()->newQuery()->where('name', $name);

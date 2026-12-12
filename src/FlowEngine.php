@@ -35,6 +35,7 @@ use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
 use Padosoft\LaravelFlow\Exceptions\FlowInputException;
 use Padosoft\LaravelFlow\Exceptions\FlowNotRegisteredException;
 use Padosoft\LaravelFlow\Exceptions\PersistenceUnavailableException;
+use Padosoft\LaravelFlow\Executor\DefinitionPin;
 use Padosoft\LaravelFlow\Executor\GraphApprovalCoordinator;
 use Padosoft\LaravelFlow\Executor\GraphRunner;
 use Padosoft\LaravelFlow\Executor\GraphRunResult;
@@ -42,6 +43,8 @@ use Padosoft\LaravelFlow\Executor\Jobs\CoordinatorJob;
 use Padosoft\LaravelFlow\Executor\QueueGraphCoordinator;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Executor\State\RunState;
+use Padosoft\LaravelFlow\Graph\Exceptions\DefinitionLifecycleException;
+use Padosoft\LaravelFlow\Graph\Exceptions\DefinitionNotFoundException;
 use Padosoft\LaravelFlow\Graph\Exceptions\DefinitionSignatureException;
 use Padosoft\LaravelFlow\Graph\Exceptions\InvalidGraphException;
 use Padosoft\LaravelFlow\Graph\GraphDefinition;
@@ -318,6 +321,85 @@ class FlowEngine
      */
     public function dispatchGraph(GraphDefinition $graph, array $input, ?FlowExecutionOptions $options = null, string $definitionName = 'graph'): string
     {
+        return $this->dispatchGraphPinned($graph, $input, $options, $definitionName, null);
+    }
+
+    /**
+     * Queue a run of a persisted graph definition. `$definitionId` is the
+     * definition NAME (string) or the id of any `flow_definitions` row of it
+     * (int); `$version` null runs the latest PUBLISHED version, an explicit
+     * version must be published. The run is pinned to that version
+     * (`definition_version` / `definition_checksum`). Returns the run id.
+     *
+     * @param  array<string, mixed>  $input
+     *
+     * @throws DefinitionNotFoundException
+     * @throws DefinitionLifecycleException
+     */
+    public function dispatchDefinition(int|string $definitionId, ?int $version, array $input, ?FlowExecutionOptions $options = null): string
+    {
+        [$stored, $graph] = $this->resolveStoredDefinition($definitionId, $version);
+
+        return $this->dispatchGraphPinned($graph, $input, $options, $stored->name, new DefinitionPin($stored->version, $stored->checksum));
+    }
+
+    /**
+     * Run a persisted graph definition synchronously (same resolution rules
+     * as {@see self::dispatchDefinition()}).
+     *
+     * @param  array<string, mixed>  $input
+     */
+    public function runDefinition(int|string $definitionId, ?int $version, array $input, ?FlowExecutionOptions $options = null): GraphRunResult
+    {
+        [$stored, $graph] = $this->resolveStoredDefinition($definitionId, $version);
+
+        return $this->graphRunner()->run($graph, $input, $options, false, $stored->name, $this->contextResolver()->capture(), new DefinitionPin($stored->version, $stored->checksum));
+    }
+
+    /**
+     * Dry-run a persisted graph definition (writes no rows; same resolution
+     * rules as {@see self::dispatchDefinition()}).
+     *
+     * @param  array<string, mixed>  $input
+     */
+    public function dryRunDefinition(int|string $definitionId, ?int $version, array $input, ?FlowExecutionOptions $options = null): GraphRunResult
+    {
+        [$stored, $graph] = $this->resolveStoredDefinition($definitionId, $version);
+
+        return $this->graphRunner()->run($graph, $input, $options, true, $stored->name, $this->contextResolver()->capture());
+    }
+
+    /**
+     * @return array{0: StoredDefinition, 1: GraphDefinition}
+     */
+    private function resolveStoredDefinition(int|string $definitionId, ?int $version): array
+    {
+        /** @var DefinitionRepository $definitions */
+        $definitions = $this->container->make(DefinitionRepository::class);
+        $name = is_int($definitionId) ? $definitions->findById($definitionId)->name : $definitionId;
+
+        if ($version === null) {
+            $stored = $definitions->latest($name, StoredDefinition::STATUS_PUBLISHED);
+
+            if ($stored === null) {
+                throw DefinitionNotFoundException::noPublishedVersion($name);
+            }
+        } else {
+            $stored = $definitions->find($name, $version);
+
+            if ($stored->status !== StoredDefinition::STATUS_PUBLISHED) {
+                throw new DefinitionLifecycleException($name, $version, $stored->status, 'run');
+            }
+        }
+
+        return [$stored, (new GraphSerializer)->fromArray($stored->graph)];
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     */
+    private function dispatchGraphPinned(GraphDefinition $graph, array $input, ?FlowExecutionOptions $options, string $definitionName, ?DefinitionPin $pin): string
+    {
         if ($this->storeForExecution(false) === null) {
             throw new FlowExecutionException('Queued graph execution requires persistence to be enabled.');
         }
@@ -327,7 +409,7 @@ class FlowEngine
 
         /** @var QueueGraphCoordinator $coordinator */
         $coordinator = $this->container->make(QueueGraphCoordinator::class);
-        $runId = $coordinator->start($graph, $input, $options, $definitionName, $executionContext);
+        $runId = $coordinator->start($graph, $input, $options, $definitionName, $executionContext, $pin);
 
         /** @var BusDispatcher $bus */
         $bus = $this->container->make(BusDispatcher::class);

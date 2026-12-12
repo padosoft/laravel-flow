@@ -15,6 +15,7 @@ use Illuminate\Database\ConnectionResolverInterface;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\ServiceProvider;
 use InvalidArgumentException;
+use Padosoft\LaravelFlow\Approval\AllowTokenHolderApproverResolver;
 use Padosoft\LaravelFlow\Broadcasting\GraphProgressBroadcaster;
 use Padosoft\LaravelFlow\Console\ApproveFlowCommand;
 use Padosoft\LaravelFlow\Console\DeliverWebhookOutboxCommand;
@@ -29,6 +30,7 @@ use Padosoft\LaravelFlow\Console\ResumeDueTimersCommand;
 use Padosoft\LaravelFlow\Console\TaintCommand;
 use Padosoft\LaravelFlow\Context\NullContextResolver;
 use Padosoft\LaravelFlow\Contracts\ApprovalRepository;
+use Padosoft\LaravelFlow\Contracts\ApproverResolver;
 use Padosoft\LaravelFlow\Contracts\AuditRepository;
 use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
 use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
@@ -218,6 +220,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
                 approvals: $app->make(ApprovalRepository::class),
                 tokenTtlMinutes: is_numeric($ttlMinutes) && (int) $ttlMinutes >= 1 ? (int) $ttlMinutes : 1440,
                 clock: static fn (): \DateTimeImmutable => Date::now()->toDateTimeImmutable(),
+                events: new GraphEvents($app),
             );
         });
         $this->app->singleton(FlowDashboardReadModel::class, function (Container $app): FlowDashboardReadModel {
@@ -325,6 +328,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
                 max(0, (int) $app->make(ConfigRepository::class)->get('laravel-flow.executor.max_inline_delay_seconds', 5)),
                 (bool) $app->make(ConfigRepository::class)->get('laravel-flow.executor.preemptive_timeout', true),
                 new GraphEvents($app),
+                $app->make(ApproverResolver::class),
             );
         });
         $this->app->bind(GraphSaga::class, function (Container $app): GraphSaga {
@@ -336,6 +340,25 @@ final class LaravelFlowServiceProvider extends ServiceProvider
                 $app,
                 $this->compensationConcurrencyDriver($app, $config),
             );
+        });
+        $this->app->bind(ApproverResolver::class, function (Container $app): ApproverResolver {
+            $class = $app->make(ConfigRepository::class)->get('laravel-flow.approval.approver_resolver');
+
+            if (! is_string($class) || $class === '') {
+                $class = AllowTokenHolderApproverResolver::class;
+            }
+
+            $resolver = $app->make($class);
+
+            if (! $resolver instanceof ApproverResolver) {
+                throw new InvalidArgumentException(sprintf(
+                    'laravel-flow.approval.approver_resolver [%s] must implement %s.',
+                    $class,
+                    ApproverResolver::class,
+                ));
+            }
+
+            return $resolver;
         });
         $this->app->bind(ExecutionContextResolver::class, function (Container $app): ExecutionContextResolver {
             $class = $app->make(ConfigRepository::class)->get('laravel-flow.context_resolver');
@@ -546,6 +569,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             __DIR__.'/../database/migrations/2026_09_28_000001_add_active_ports_to_flow_run_nodes.php' => $this->app->databasePath('migrations/2026_09_28_000001_add_active_ports_to_flow_run_nodes.php'),
             __DIR__.'/../database/migrations/2026_09_28_000002_add_resume_at_to_flow_run_nodes.php' => $this->app->databasePath('migrations/2026_09_28_000002_add_resume_at_to_flow_run_nodes.php'),
             __DIR__.'/../database/migrations/2026_12_12_000001_add_v3_columns_to_flow_runs.php' => $this->app->databasePath('migrations/2026_12_12_000001_add_v3_columns_to_flow_runs.php'),
+            __DIR__.'/../database/migrations/2026_12_12_000002_add_approvers_to_flow_approvals.php' => $this->app->databasePath('migrations/2026_12_12_000002_add_approvers_to_flow_approvals.php'),
         ], 'laravel-flow-migrations');
 
         $this->commands([

@@ -9,9 +9,12 @@ use DateTimeInterface;
 use InvalidArgumentException;
 use Padosoft\LaravelFlow\Contracts\ApprovalDecisionRepository;
 use Padosoft\LaravelFlow\Contracts\ApprovalRepository;
+use Padosoft\LaravelFlow\Contracts\ApproverAwareApprovalRepository;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Contracts\RedactorAwareApprovalRepository;
+use Padosoft\LaravelFlow\Events\ApprovalExpired;
 use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
+use Padosoft\LaravelFlow\Executor\GraphEvents;
 use Padosoft\LaravelFlow\Models\FlowApprovalRecord;
 
 /**
@@ -30,28 +33,40 @@ final class ApprovalTokenManager
         private readonly ApprovalRepository $approvals,
         private readonly int $tokenTtlMinutes = self::DEFAULT_TTL_MINUTES,
         ?callable $clock = null,
+        private readonly ?GraphEvents $events = null,
     ) {
         $this->clock = $clock;
     }
 
     /**
      * @param  array<string, mixed>  $payload
+     * @param  list<array{type: string, id: string}>  $approvers  who may decide (stored on flow_approvals.approvers)
      */
-    public function issue(string $runId, string $stepName, array $payload = []): IssuedApprovalToken
+    public function issue(string $runId, string $stepName, array $payload = [], array $approvers = []): IssuedApprovalToken
     {
         $plainTextToken = $this->generatePlainTextToken();
         $tokenHash = self::hashToken($plainTextToken);
         $expiresAt = $this->now()->modify(sprintf('+%d minutes', $this->ttlMinutes()));
         $approvalId = $this->generateId();
 
-        $record = $this->approvals->createPending(
-            id: $approvalId,
-            runId: $runId,
-            stepName: $stepName,
-            tokenHash: $tokenHash,
-            expiresAt: $expiresAt,
-            payload: $payload,
-        );
+        $record = $this->approvals instanceof ApproverAwareApprovalRepository
+            ? $this->approvals->createPending(
+                id: $approvalId,
+                runId: $runId,
+                stepName: $stepName,
+                tokenHash: $tokenHash,
+                expiresAt: $expiresAt,
+                payload: $payload,
+                approvers: $approvers,
+            )
+            : $this->approvals->createPending(
+                id: $approvalId,
+                runId: $runId,
+                stepName: $stepName,
+                tokenHash: $tokenHash,
+                expiresAt: $expiresAt,
+                payload: $payload,
+            );
 
         return new IssuedApprovalToken(
             approvalId: $record->id,
@@ -116,7 +131,7 @@ final class ApprovalTokenManager
             && $expiresAt instanceof DateTimeImmutable
             && $expiresAt <= $now
         ) {
-            $expired = $this->approvals->expirePending($tokenHash, $now);
+            $expired = $this->expire($tokenHash, $now);
 
             if ($expired instanceof FlowApprovalRecord) {
                 return $expired;
@@ -154,7 +169,7 @@ final class ApprovalTokenManager
         $expiresAt = $this->immutableDate($record->expires_at);
 
         if ($expiresAt instanceof DateTimeImmutable && $expiresAt <= $now) {
-            $this->approvals->expirePending($tokenHash, $now);
+            $this->expire($tokenHash, $now);
 
             return null;
         }
@@ -239,6 +254,7 @@ final class ApprovalTokenManager
 
     public function expireIssued(IssuedApprovalToken $token, ?DateTimeInterface $decidedAt = null): ?FlowApprovalRecord
     {
+        // A rollback of a token whose pause failed to persist, not a lapse: no ApprovalExpired.
         return $this->approvals->expirePending($token->tokenHash, $this->immutableDate($decidedAt) ?? $this->now());
     }
 
@@ -248,7 +264,7 @@ final class ApprovalTokenManager
             return $this;
         }
 
-        return new self($this->approvals->withPayloadRedactor($redactor), $this->tokenTtlMinutes, $this->clock);
+        return new self($this->approvals->withPayloadRedactor($redactor), $this->tokenTtlMinutes, $this->clock, $this->events);
     }
 
     public static function hashToken(string $plainTextToken): string
@@ -333,7 +349,7 @@ final class ApprovalTokenManager
     private function expirePendingIfExpired(string $tokenHash, DateTimeImmutable $now): ?FlowApprovalRecord
     {
         if (! ($this->approvals instanceof ApprovalDecisionRepository)) {
-            return $this->approvals->expirePending($tokenHash, $now);
+            return $this->expire($tokenHash, $now);
         }
 
         $current = $this->approvals->findByTokenHash($tokenHash);
@@ -348,7 +364,22 @@ final class ApprovalTokenManager
             return null;
         }
 
-        return $this->approvals->expirePending($tokenHash, $now);
+        return $this->expire($tokenHash, $now);
+    }
+
+    /**
+     * Expire one pending token and announce it ({@see ApprovalExpired})
+     * when this call is the one that expired it.
+     */
+    private function expire(string $tokenHash, DateTimeInterface $decidedAt): ?FlowApprovalRecord
+    {
+        $expired = $this->approvals->expirePending($tokenHash, $decidedAt);
+
+        if ($expired instanceof FlowApprovalRecord && $expired->status === FlowApprovalRecord::STATUS_EXPIRED) {
+            $this->events?->approvalExpired($expired->run_id, $expired->step_name);
+        }
+
+        return $expired;
     }
 
     private function ttlMinutes(): int

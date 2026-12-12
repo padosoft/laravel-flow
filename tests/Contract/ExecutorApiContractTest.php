@@ -165,9 +165,9 @@ final class ExecutorApiContractTest extends TestCase
         $ctor = (new ReflectionClass(NodeExecutor::class))->getConstructor();
         $params = $ctor?->getParameters() ?? [];
         $names = array_map(static fn (\ReflectionParameter $p): string => $p->getName(), $params);
-        $this->assertSame(['maxInlineDelaySeconds', 'preemptiveTimeouts', 'events'], array_slice($names, -3));
+        $this->assertSame(['maxInlineDelaySeconds', 'preemptiveTimeouts', 'events', 'approverResolver'], array_slice($names, -4));
 
-        foreach (array_slice($params, -3) as $param) {
+        foreach (array_slice($params, -4) as $param) {
             $this->assertTrue($param->isDefaultValueAvailable(), $param->getName());
         }
     }

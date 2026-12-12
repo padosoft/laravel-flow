@@ -10,6 +10,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Sleep;
 use Padosoft\LaravelFlow\ApprovalTokenManager;
 use Padosoft\LaravelFlow\Broadcasting\GraphProgressBroadcaster;
+use Padosoft\LaravelFlow\Contracts\ApproverResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
@@ -66,6 +67,7 @@ final class NodeExecutor
         // cooperatively when the attempt returns.
         private readonly bool $preemptiveTimeouts = true,
         private readonly ?GraphEvents $events = null,
+        private readonly ?ApproverResolver $approverResolver = null,
     ) {}
 
     /**
@@ -336,6 +338,8 @@ final class NodeExecutor
         // the token must already exist by the time that event is observable —
         // never announce a pause before the thing it is pausing FOR exists.
         $issuedApprovalToken = null;
+        /** @var list<array{type: string, id: string}> $approvers */
+        $approvers = [];
 
         if ($state === NodeState::Paused
             && $this->approvalTokens !== null
@@ -343,10 +347,11 @@ final class NodeExecutor
             && $resolved->definition->handlerClass === ApprovalGateNode::class
         ) {
             try {
+                $approvers = $this->approverResolver?->approversFor($runId, $node->id, $node->config) ?? [];
                 $issuedApprovalToken = $this->approvalTokens->issue($runId, $node->id, [
                     'definition_name' => $definitionName,
                     'node_id' => $node->id,
-                ]);
+                ], $approvers);
             } catch (Throwable $e) {
                 // The node itself already paused successfully — an
                 // approval-infrastructure failure must not fail it. Log only
@@ -381,6 +386,11 @@ final class NodeExecutor
             // Likewise only a timer pause writes resume_at.
             ...($resumeAt !== null ? ['resume_at' => $resumeAt] : []),
         ]);
+
+        // Announced after the paused row is durable (the token already exists).
+        if ($issuedApprovalToken !== null) {
+            $this->events?->approvalRequested($runId, $node->id, $approvers, $issuedApprovalToken->expiresAt);
+        }
 
         // Populate the cache after a fresh success (redaction gate + skip-on-
         // divergence enforced inside NodeCache::put()). Best-effort: a failed

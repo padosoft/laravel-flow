@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace Padosoft\LaravelFlow\Executor;
 
+use DateTimeImmutable;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Events\Dispatcher;
+use Padosoft\LaravelFlow\Events\ApprovalExpired;
+use Padosoft\LaravelFlow\Events\ApprovalRequested;
 use Padosoft\LaravelFlow\Events\NodeFailed;
 use Padosoft\LaravelFlow\Events\NodeSucceeded;
 use Padosoft\LaravelFlow\Events\NodeTimedOut;
@@ -88,6 +91,19 @@ final class GraphEvents
         if ($event !== null) {
             $this->dispatch($event);
         }
+    }
+
+    /**
+     * @param  list<array{type: string, id: string}>  $approvers
+     */
+    public function approvalRequested(string $runId, string $nodeId, array $approvers, ?DateTimeImmutable $expiresAt): void
+    {
+        $this->dispatch(new ApprovalRequested($runId, $nodeId, $approvers, $expiresAt));
+    }
+
+    public function approvalExpired(string $runId, string $nodeId): void
+    {
+        $this->dispatch(new ApprovalExpired($runId, $nodeId));
     }
 
     private function dispatch(object $event): void

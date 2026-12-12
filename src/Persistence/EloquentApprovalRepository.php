@@ -8,6 +8,7 @@ use DateTimeInterface;
 use InvalidArgumentException;
 use Padosoft\LaravelFlow\Contracts\ApprovalDecisionRepository;
 use Padosoft\LaravelFlow\Contracts\ApprovalRepository;
+use Padosoft\LaravelFlow\Contracts\ApproverAwareApprovalRepository;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Contracts\RedactorAwareApprovalRepository;
 use Padosoft\LaravelFlow\Models\FlowApprovalRecord;
@@ -16,7 +17,7 @@ use Padosoft\LaravelFlow\Models\FlowRunRecord;
 /**
  * @internal
  */
-final class EloquentApprovalRepository implements ApprovalDecisionRepository, ApprovalRepository, RedactorAwareApprovalRepository
+final class EloquentApprovalRepository implements ApprovalDecisionRepository, ApprovalRepository, ApproverAwareApprovalRepository, RedactorAwareApprovalRepository
 {
     public function __construct(
         private readonly ?string $connection,
@@ -35,8 +36,11 @@ final class EloquentApprovalRepository implements ApprovalDecisionRepository, Ap
         string $tokenHash,
         DateTimeInterface $expiresAt,
         array $payload = [],
+        array $approvers = [],
     ): FlowApprovalRecord {
         $model = $this->newModel();
+        // Approver references (type + id) are not payload: never redacted.
+        $model->forceFill(['approvers' => $approvers === [] ? null : $approvers]);
         $model->forceFill($this->redact([
             'expires_at' => $expiresAt,
             'id' => $id,

@@ -1,6 +1,7 @@
 <?php
 
 declare(strict_types=1);
+use Padosoft\LaravelFlow\Approval\AllowTokenHolderApproverResolver;
 use Padosoft\LaravelFlow\Context\NullContextResolver;
 
 $queueLockSeconds = env('LARAVEL_FLOW_QUEUE_LOCK_SECONDS', 3600);
@@ -120,6 +121,9 @@ return [
         'token_ttl_minutes' => is_numeric($approvalTokenTtlMinutes) && (int) $approvalTokenTtlMinutes >= 1
             ? (int) $approvalTokenTtlMinutes
             : 1440,
+        // Who may decide a flow.approval gate (Contracts\ApproverResolver).
+        // The default lets whoever holds the token decide, as in 2.x.
+        'approver_resolver' => AllowTokenHolderApproverResolver::class,
     ],
 
     /*

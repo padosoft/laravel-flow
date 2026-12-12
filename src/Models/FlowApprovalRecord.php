@@ -15,6 +15,7 @@ use Illuminate\Database\Eloquent\Model;
  * @property string|null $previous_token_hash
  * @property array<string, mixed>|null $payload
  * @property array<string, mixed>|null $actor
+ * @property list<array{type: string, id: string}>|null $approvers
  * @property \DateTimeInterface|null $expires_at
  * @property \DateTimeInterface|null $consumed_at
  * @property \DateTimeInterface|null $decided_at
@@ -49,6 +50,7 @@ final class FlowApprovalRecord extends Model
      */
     protected $casts = [
         'actor' => 'array',
+        'approvers' => 'array',
         'consumed_at' => 'immutable_datetime',
         'created_at' => 'immutable_datetime',
         'decided_at' => 'immutable_datetime',

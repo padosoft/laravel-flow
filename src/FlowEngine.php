@@ -19,6 +19,7 @@ use Illuminate\Database\QueryException;
 use InvalidArgumentException;
 use JsonException;
 use Padosoft\LaravelFlow\Contracts\ApprovalRepository;
+use Padosoft\LaravelFlow\Contracts\ApproverResolver;
 use Padosoft\LaravelFlow\Contracts\ConditionalRunRepository;
 use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
 use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
@@ -31,6 +32,7 @@ use Padosoft\LaravelFlow\Events\FlowStepCompleted;
 use Padosoft\LaravelFlow\Events\FlowStepFailed;
 use Padosoft\LaravelFlow\Events\FlowStepStarted;
 use Padosoft\LaravelFlow\Exceptions\ApprovalPersistenceException;
+use Padosoft\LaravelFlow\Exceptions\ApproverNotAllowedException;
 use Padosoft\LaravelFlow\Exceptions\FlowCompensationException;
 use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
 use Padosoft\LaravelFlow\Exceptions\FlowInputException;
@@ -1410,9 +1412,46 @@ class FlowEngine
         [$store, $redactor] = $this->approvalDecisionStore();
         $approval = $this->approvalDecisionRecord($tokenHash);
 
+        // Approver binding: checked BEFORE the lock and the token consume, so
+        // a refused actor leaves the token pending for the rightful approver.
+        $this->assertActorMayDecide($approval, $actor, $store);
+
         return $this->withApprovalDecisionLock($tokenHash, $decision, $approval, $store, function () use ($tokenHash, $decision, $payload, $actor, $store, $redactor): FlowRun {
             return $this->decideApprovalWithLock($tokenHash, $decision, $payload, $actor, $store, $redactor);
         });
+    }
+
+    /**
+     * @param  array<string, mixed>  $actor
+     */
+    private function assertActorMayDecide(FlowApprovalRecord $approval, array $actor, FlowStore $store): void
+    {
+        /** @var ApproverResolver $resolver */
+        $resolver = $this->container->make(ApproverResolver::class);
+        $config = $this->approvalGateConfig($this->approvalRunRecord($approval, $store), $approval->step_name);
+
+        if (! $resolver->canApprove($actor, $approval->run_id, $approval->step_name, $config)) {
+            throw new ApproverNotAllowedException($approval->run_id, $approval->step_name);
+        }
+    }
+
+    /**
+     * The gate node's config from the run's pinned graph; [] for a v1 run or
+     * a graph that cannot be read (the resolver then decides on [] alone).
+     *
+     * @return array<string, mixed>
+     */
+    private function approvalGateConfig(FlowRunRecord $run, string $nodeId): array
+    {
+        if (! is_array($run->graph) || $run->graph === []) {
+            return [];
+        }
+
+        try {
+            return (new GraphSerializer)->fromArray($run->graph)->node($nodeId)->config ?? [];
+        } catch (Throwable) {
+            return [];
+        }
     }
 
     private function approvalDecisionRecord(string $tokenHash): FlowApprovalRecord

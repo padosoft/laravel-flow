@@ -6,6 +6,7 @@ namespace Padosoft\LaravelFlow\Console;
 
 use Illuminate\Console\Command;
 use JsonException;
+use Padosoft\LaravelFlow\Console\Concerns\ReadsStringInput;
 use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
 use Padosoft\LaravelFlow\Graph\Exceptions\DefinitionNotFoundException;
 use Padosoft\LaravelFlow\Graph\Exceptions\DefinitionSignatureException;
@@ -17,6 +18,8 @@ use Padosoft\LaravelFlow\Graph\StoredDefinition;
  */
 final class ExportFlowDefinitionCommand extends Command
 {
+    use ReadsStringInput;
+
     /**
      * @var string
      */
@@ -32,7 +35,7 @@ final class ExportFlowDefinitionCommand extends Command
 
     public function handle(DefinitionRepository $definitions, GraphTransfer $transfer): int
     {
-        $name = (string) $this->argument('name');
+        $name = $this->stringArgument('name');
         $rawVersion = $this->option('definition-version');
 
         if ($rawVersion !== null && (! is_string($rawVersion) || ! ctype_digit($rawVersion) || (int) $rawVersion < 1)) {

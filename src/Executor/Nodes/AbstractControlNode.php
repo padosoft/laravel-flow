@@ -117,11 +117,14 @@ abstract class AbstractControlNode implements FlowNodeHandler
         return $inputs;
     }
 
+    /**
+     * @return int<1, max>
+     */
     protected function maxConcurrency(NodeContext $context): int
     {
         $max = $context->inputs['maxConcurrency'] ?? 1;
 
-        return is_numeric($max) && (int) $max >= 1 ? (int) $max : 1;
+        return is_numeric($max) ? max(1, (int) $max) : 1;
     }
 
     /**

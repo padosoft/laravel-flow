@@ -76,7 +76,7 @@ final class FlowPruner
                     ->whereIn('run_id', $runIds)
                     ->count();
 
-                /** @var object{id:mixed, finished_at:mixed} $last */
+                /** @var \stdClass $last */
                 $last = $batch->last();
                 $afterFinishedAt = (string) $last->finished_at;
                 $afterId = (string) $last->id;
@@ -103,7 +103,7 @@ final class FlowPruner
     }
 
     /**
-     * @return Collection<int, object{id:mixed, finished_at:mixed}>
+     * @return Collection<int, \stdClass>
      */
     private function matchingRunIdBatch(
         ConnectionInterface $connection,

@@ -1788,7 +1788,7 @@ class FlowEngine
 
         $redactor = $this->redactorForExecution();
 
-        return [$this->storeWithExecutionRedactor($store, $redactor), $redactor];
+        return [$this->storeWithExecutionRedactor($store, $redactor) ?? $store, $redactor];
     }
 
     /**
@@ -1990,7 +1990,7 @@ class FlowEngine
                     $store,
                     $run,
                     $state->approvalStep,
-                    $state->approvalStepRecord->sequence,
+                    $state->approvalSequence,
                     $state->context,
                     $result,
                     $startedAt,
@@ -2049,7 +2049,7 @@ class FlowEngine
                 $run,
                 $store,
                 $state->approvalStep,
-                $state->approvalStepRecord->sequence,
+                $state->approvalSequence,
                 FlowStepResult::failed($e),
                 $startedAt,
                 $this->now(),
@@ -2067,7 +2067,7 @@ class FlowEngine
             $contextAfterStep,
             $completedSteps,
             $state->approvalIndex + 1,
-            $state->approvalStepRecord->sequence,
+            $state->approvalSequence,
             $store,
             $redactor,
         );
@@ -2150,7 +2150,7 @@ class FlowEngine
                     $store,
                     $run,
                     $state->approvalStep,
-                    $state->approvalStepRecord->sequence,
+                    $state->approvalSequence,
                     $state->context,
                     $result,
                     $startedAt,
@@ -2212,7 +2212,7 @@ class FlowEngine
                 $run,
                 $store,
                 $state->approvalStep,
-                $state->approvalStepRecord->sequence,
+                $state->approvalSequence,
                 $result,
                 $startedAt,
                 $finishedAt,
@@ -2306,6 +2306,7 @@ class FlowEngine
         $context = new FlowContext($runRecord->id, $definition->name, $input, [], (bool) $runRecord->dry_run);
         $completedSteps = [];
         $approvalStepRecord = null;
+        $approvalSequence = 0;
         $expectedIndex = 0;
         $retryCompletedSteps = [];
         $retryContext = $context;
@@ -2314,6 +2315,15 @@ class FlowEngine
         $pausedDownstreamStep = null;
 
         foreach ($this->stepRecordsForRun($store, $runRecord->id) as $stepRecord) {
+            $sequence = $stepRecord->sequence;
+
+            if ($sequence === null) {
+                throw new FlowExecutionException(sprintf(
+                    'Cannot resume approval because persisted step [%s] has no sequence.',
+                    $stepRecord->node_id,
+                ));
+            }
+
             $result = $this->flowStepResultFromRecord($stepRecord);
 
             if ($result instanceof FlowStepResult) {
@@ -2355,7 +2365,7 @@ class FlowEngine
                 $completedSteps[] = $definition->steps[$stepIndex];
                 $retryCompletedSteps = $completedSteps;
                 $retryContext = $context;
-                $retrySequence = $stepRecord->sequence;
+                $retrySequence = $sequence;
                 $retryStartIndex = $stepIndex + 1;
                 $expectedIndex++;
 
@@ -2364,11 +2374,12 @@ class FlowEngine
 
             if ($stepIndex === $approvalIndex) {
                 $approvalStepRecord = $stepRecord;
+                $approvalSequence = $sequence;
 
                 if ($stepRecord->status === 'succeeded') {
                     $retryContext = $context->withStepOutput($stepRecord->node_id, $stepRecord->outputs ?? []);
                     $retryCompletedSteps = [...$completedSteps, $approvalStep];
-                    $retrySequence = $stepRecord->sequence;
+                    $retrySequence = $sequence;
                     $retryStartIndex = $approvalIndex + 1;
                 } elseif (! in_array($stepRecord->status, ['paused', 'failed'], true)) {
                     throw new FlowExecutionException(sprintf(
@@ -2398,7 +2409,7 @@ class FlowEngine
             }
 
             if ($stepRecord->status === 'running' && $runRecord->status === FlowRun::STATUS_RUNNING) {
-                $retrySequence = max(0, $stepRecord->sequence - 1);
+                $retrySequence = max(0, $sequence - 1);
                 $retryStartIndex = $stepIndex;
                 $expectedIndex++;
 
@@ -2418,7 +2429,7 @@ class FlowEngine
             }
 
             $retryCompletedSteps[] = $definition->steps[$stepIndex];
-            $retrySequence = $stepRecord->sequence;
+            $retrySequence = $sequence;
             $retryStartIndex = $stepIndex + 1;
             $expectedIndex++;
         }
@@ -2435,6 +2446,7 @@ class FlowEngine
             approvalIndex: $approvalIndex,
             approvalStep: $approvalStep,
             approvalStepRecord: $approvalStepRecord,
+            approvalSequence: $approvalSequence,
             completedSteps: $completedSteps,
             context: $context,
             definition: $definition,

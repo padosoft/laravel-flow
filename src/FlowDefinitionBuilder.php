@@ -158,6 +158,8 @@ final class FlowDefinitionBuilder
             ));
         }
 
-        $this->steps[$count - 1] = $mutator($this->steps[$count - 1]);
+        $steps = $this->steps;
+        $steps[$count - 1] = $mutator($steps[$count - 1]);
+        $this->steps = array_values($steps);
     }
 }

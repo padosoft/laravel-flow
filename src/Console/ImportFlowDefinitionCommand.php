@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Padosoft\LaravelFlow\Console;
 
 use Illuminate\Console\Command;
+use Padosoft\LaravelFlow\Console\Concerns\ReadsStringInput;
 use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
 use Padosoft\LaravelFlow\Graph\Exceptions\DefinitionSignatureException;
 use Padosoft\LaravelFlow\Graph\Exceptions\InvalidGraphException;
@@ -17,6 +18,8 @@ use Throwable;
  */
 final class ImportFlowDefinitionCommand extends Command
 {
+    use ReadsStringInput;
+
     private const FORMAT_NATIVE = 'laravel-flow';
 
     private const FORMAT_FLOW2 = 'flow2';
@@ -37,7 +40,7 @@ final class ImportFlowDefinitionCommand extends Command
 
     public function handle(GraphTransfer $transfer, Flow2Importer $flow2Importer, DefinitionRepository $definitions): int
     {
-        $format = (string) $this->option('format');
+        $format = $this->stringOption('format');
 
         if (! in_array($format, [self::FORMAT_NATIVE, self::FORMAT_FLOW2], true)) {
             $this->error(sprintf('Unsupported --format [%s]; expected "%s" or "%s".', $format, self::FORMAT_NATIVE, self::FORMAT_FLOW2));
@@ -45,7 +48,7 @@ final class ImportFlowDefinitionCommand extends Command
             return self::FAILURE;
         }
 
-        $path = (string) $this->argument('file');
+        $path = $this->stringArgument('file');
         $json = @file_get_contents($path);
 
         if ($json === false) {

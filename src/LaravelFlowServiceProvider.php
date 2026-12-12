@@ -8,6 +8,7 @@ use Illuminate\Concurrency\ConcurrencyManager;
 use Illuminate\Contracts\Bus\Dispatcher as BusDispatcher;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Concurrency\Driver as ConcurrencyDriver;
+use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Database\ConnectionResolverInterface;
@@ -112,7 +113,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
 
         $this->app->singleton(FlowEngine::class, function (Container $app): FlowEngine {
             /** @var array<string, mixed> $config */
-            $config = $app['config']->get('laravel-flow', []);
+            $config = $app->make(ConfigRepository::class)->get('laravel-flow', []);
             /** @var Dispatcher $events */
             $events = $app->make(Dispatcher::class);
 
@@ -127,7 +128,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
 
         $this->app->singleton(PayloadRedactor::class, function (Container $app): PayloadRedactor {
             /** @var array<string, mixed> $redaction */
-            $redaction = $app['config']->get('laravel-flow.persistence.redaction', []);
+            $redaction = $app->make(ConfigRepository::class)->get('laravel-flow.persistence.redaction', []);
 
             return new KeyBasedPayloadRedactor(
                 enabled: (bool) ($redaction['enabled'] ?? true),
@@ -153,7 +154,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
 
         $this->app->singleton(FlowStore::class, function (Container $app): FlowStore {
             /** @var string|null $connection */
-            $connection = $app['config']->get('laravel-flow.default_storage');
+            $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
 
             return new EloquentFlowStore(
                 connection: $connection,
@@ -165,20 +166,20 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         $this->app->bind(RunNodeRepository::class, fn (Container $app): RunNodeRepository => $app->make(FlowStore::class)->runNodes());
         $this->app->bind(NodeChildRepository::class, function (Container $app): NodeChildRepository {
             /** @var string|null $connection */
-            $connection = $app['config']->get('laravel-flow.default_storage');
+            $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
 
             return new EloquentNodeChildRepository($connection, $app->make(ExecutionScopedPayloadRedactor::class));
         });
         $this->app->bind(NodeCacheRepository::class, function (Container $app): NodeCacheRepository {
             /** @var string|null $connection */
-            $connection = $app['config']->get('laravel-flow.default_storage');
+            $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
 
             return new EloquentNodeCacheRepository($connection);
         });
         $this->app->bind(AuditRepository::class, fn (Container $app): AuditRepository => $app->make(FlowStore::class)->audit());
         $this->app->singleton(EloquentWebhookOutboxRepository::class, function (Container $app): EloquentWebhookOutboxRepository {
             /** @var string|null $connection */
-            $connection = $app['config']->get('laravel-flow.default_storage');
+            $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
 
             return new EloquentWebhookOutboxRepository(
                 connection: $connection,
@@ -187,9 +188,9 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         });
         $this->app->singleton(WebhookDeliveryClient::class, function (Container $app): WebhookDeliveryClient {
             /** @var mixed $secret */
-            $secret = $app['config']->get('laravel-flow.webhook.secret');
+            $secret = $app->make(ConfigRepository::class)->get('laravel-flow.webhook.secret');
             /** @var mixed $timeoutSeconds */
-            $timeoutSeconds = $app['config']->get('laravel-flow.webhook.timeout_seconds', 5);
+            $timeoutSeconds = $app->make(ConfigRepository::class)->get('laravel-flow.webhook.timeout_seconds', 5);
 
             return new WebhookDeliveryClient(
                 timeoutSeconds: is_numeric($timeoutSeconds) && (int) $timeoutSeconds >= 1 ? (int) $timeoutSeconds : 5,
@@ -198,7 +199,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         });
         $this->app->bind(ApprovalRepository::class, function (Container $app): ApprovalRepository {
             /** @var string|null $connection */
-            $connection = $app['config']->get('laravel-flow.default_storage');
+            $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
 
             return new EloquentApprovalRepository(
                 connection: $connection,
@@ -207,7 +208,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         });
         $this->app->singleton(ApprovalTokenManager::class, function (Container $app): ApprovalTokenManager {
             /** @var mixed $ttlMinutes */
-            $ttlMinutes = $app['config']->get('laravel-flow.approval.token_ttl_minutes', 1440);
+            $ttlMinutes = $app->make(ConfigRepository::class)->get('laravel-flow.approval.token_ttl_minutes', 1440);
 
             return new ApprovalTokenManager(
                 approvals: $app->make(ApprovalRepository::class),
@@ -217,14 +218,14 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         });
         $this->app->singleton(FlowDashboardReadModel::class, function (Container $app): FlowDashboardReadModel {
             /** @var string|null $connection */
-            $connection = $app['config']->get('laravel-flow.default_storage');
+            $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
 
             return new FlowDashboardReadModel(connection: $connection);
         });
         $this->app->bind(DashboardActionAuthorizer::class, DenyAllAuthorizer::class);
         $this->app->bind(DefinitionSigner::class, function (Container $app): DefinitionSigner {
             /** @var mixed $secret */
-            $secret = $app['config']->get('laravel-flow.definitions.signing_secret');
+            $secret = $app->make(ConfigRepository::class)->get('laravel-flow.definitions.signing_secret');
 
             return new DefinitionSigner(
                 secret: is_string($secret) && $secret !== '' ? $secret : null,
@@ -232,7 +233,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         });
         $this->app->bind(DefinitionRepository::class, function (Container $app): DefinitionRepository {
             /** @var string|null $connection */
-            $connection = $app['config']->get('laravel-flow.default_storage');
+            $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
 
             return new EloquentDefinitionRepository(
                 connection: $connection,
@@ -249,7 +250,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             // cannot be accidentally dropped by an app's node configuration.
             $registry->registerMany(self::BUILTIN_NODE_HANDLERS);
             /** @var mixed $configured */
-            $configured = $app['config']->get('laravel-flow.nodes.handlers', []);
+            $configured = $app->make(ConfigRepository::class)->get('laravel-flow.nodes.handlers', []);
             /** @var list<class-string> $handlers */
             $handlers = array_values(array_filter(
                 is_array($configured) ? $configured : [],
@@ -277,7 +278,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         ));
         $this->app->singleton(GraphProgressBroadcaster::class, function (Container $app): GraphProgressBroadcaster {
             /** @var array<string, mixed> $broadcasting */
-            $broadcasting = $app['config']->get('laravel-flow.broadcasting', []);
+            $broadcasting = $app->make(ConfigRepository::class)->get('laravel-flow.broadcasting', []);
             $prefix = $broadcasting['channel_prefix'] ?? 'laravel-flow';
 
             return new GraphProgressBroadcaster(
@@ -289,7 +290,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         });
         $this->app->singleton(NodeExecutor::class, function (Container $app): NodeExecutor {
             /** @var array<string, mixed> $persistence */
-            $persistence = $app['config']->get('laravel-flow.persistence', []);
+            $persistence = $app->make(ConfigRepository::class)->get('laravel-flow.persistence', []);
             $persistenceEnabled = (bool) ($persistence['enabled'] ?? false);
             $cache = $persistenceEnabled ? $app->make(NodeCache::class) : null;
             $approvalTokens = $persistenceEnabled ? $app->make(ApprovalTokenManager::class) : null;
@@ -317,12 +318,12 @@ final class LaravelFlowServiceProvider extends ServiceProvider
                 $payloadRedactor,
                 $this->executorDefaultRetry($app),
                 $app->make(GraphProgressBroadcaster::class),
-                max(0, (int) $app['config']->get('laravel-flow.executor.max_inline_delay_seconds', 5)),
+                max(0, (int) $app->make(ConfigRepository::class)->get('laravel-flow.executor.max_inline_delay_seconds', 5)),
             );
         });
         $this->app->bind(GraphSaga::class, function (Container $app): GraphSaga {
             /** @var array<string, mixed> $config */
-            $config = $app['config']->get('laravel-flow', []);
+            $config = $app->make(ConfigRepository::class)->get('laravel-flow', []);
 
             return new GraphSaga(
                 $app->make(NodeResolver::class),
@@ -332,7 +333,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         });
         $this->app->bind(GraphRunner::class, function (Container $app): GraphRunner {
             /** @var array<string, mixed> $persistence */
-            $persistence = $app['config']->get('laravel-flow.persistence', []);
+            $persistence = $app->make(ConfigRepository::class)->get('laravel-flow.persistence', []);
             $store = (bool) ($persistence['enabled'] ?? false) ? $app->make(FlowStore::class) : null;
 
             return new GraphRunner(
@@ -353,8 +354,8 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             static fn (): \DateTimeImmutable => Date::now()->toDateTimeImmutable(),
         ));
         $this->app->bind(JoinCoordinator::class, function (Container $app): JoinCoordinator {
-            $lockStore = $app['config']->get('laravel-flow.executor.lock_store')
-                ?? $app['config']->get('laravel-flow.queue.lock_store');
+            $lockStore = $app->make(ConfigRepository::class)->get('laravel-flow.executor.lock_store')
+                ?? $app->make(ConfigRepository::class)->get('laravel-flow.queue.lock_store');
 
             // The join uses its own small dedicated lock TTL + bounded block wait
             // (its critical section is fast), NOT the long node-execution lock
@@ -370,8 +371,8 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         });
         $this->app->bind(QueueGraphCoordinator::class, function (Container $app): QueueGraphCoordinator {
             /** @var string|null $connection */
-            $connection = $app['config']->get('laravel-flow.default_storage');
-            $config = $app['config'];
+            $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
+            $config = $app->make(ConfigRepository::class);
 
             $lockStore = $config->get('laravel-flow.executor.lock_store') ?? $config->get('laravel-flow.queue.lock_store');
             $lockSeconds = $config->get('laravel-flow.executor.lock_seconds') ?? $config->get('laravel-flow.queue.lock_seconds');
@@ -397,8 +398,8 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         });
         $this->app->bind(TimerResumer::class, function (Container $app): TimerResumer {
             /** @var string|null $connection */
-            $connection = $app['config']->get('laravel-flow.default_storage');
-            $config = $app['config'];
+            $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
+            $config = $app->make(ConfigRepository::class);
 
             $lockStore = $config->get('laravel-flow.executor.lock_store') ?? $config->get('laravel-flow.queue.lock_store');
             $lockSeconds = $config->get('laravel-flow.executor.lock_seconds') ?? $config->get('laravel-flow.queue.lock_seconds');
@@ -419,7 +420,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             );
         });
         $this->app->bind(GraphApprovalCoordinator::class, function (Container $app): GraphApprovalCoordinator {
-            $config = $app['config'];
+            $config = $app->make(ConfigRepository::class);
 
             $lockStore = $config->get('laravel-flow.executor.lock_store') ?? $config->get('laravel-flow.queue.lock_store');
             $lockSeconds = $config->get('laravel-flow.executor.lock_seconds') ?? $config->get('laravel-flow.queue.lock_seconds');
@@ -448,7 +449,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
      */
     private function graphCompensationStrategy(Container $app): string
     {
-        $strategy = $app['config']->get('laravel-flow.compensation_strategy');
+        $strategy = $app->make(ConfigRepository::class)->get('laravel-flow.compensation_strategy');
 
         if (! is_string($strategy) || trim($strategy) === '') {
             return GraphSaga::STRATEGY_REVERSE_ORDER;
@@ -478,7 +479,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
     private function executorDefaultRetry(Container $app): Retry
     {
         /** @var array<string, mixed> $executor */
-        $executor = $app['config']->get('laravel-flow.executor', []);
+        $executor = $app->make(ConfigRepository::class)->get('laravel-flow.executor', []);
 
         $tries = $executor['default_tries'] ?? 1;
         $backoff = $executor['default_backoff_seconds'] ?? 0;
@@ -537,7 +538,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
     private function discoverNodes(NodeRegistry $registry, Container $app): void
     {
         /** @var mixed $configured */
-        $configured = $app['config']->get('laravel-flow.nodes.discovery', []);
+        $configured = $app->make(ConfigRepository::class)->get('laravel-flow.nodes.discovery', []);
         $discovery = new NodeDiscovery;
         $configRegisteredTypes = array_keys($registry->all());
 

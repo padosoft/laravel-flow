@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Padosoft\LaravelFlow\Persistence;
 
+use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Query\Builder;
@@ -25,6 +26,23 @@ final class FlowPruner
         FlowRun::STATUS_COMPENSATED,
         FlowRun::STATUS_FAILED,
         FlowRun::STATUS_SUCCEEDED,
+        // Graph-engine terminal states (2.x never pruned them).
+        'partially_succeeded',
+        'dead_letter',
+    ];
+
+    /**
+     * Run status -> daily stats column.
+     *
+     * @var array<string, 'succeeded'|'failed'|'cancelled'>
+     */
+    private const OUTCOME = [
+        FlowRun::STATUS_SUCCEEDED => 'succeeded',
+        FlowRun::STATUS_FAILED => 'failed',
+        'dead_letter' => 'failed',
+        'partially_succeeded' => 'failed',
+        FlowRun::STATUS_COMPENSATED => 'failed',
+        FlowRun::STATUS_ABORTED => 'cancelled',
     ];
 
     public function __construct(
@@ -42,6 +60,7 @@ final class FlowPruner
         $runs = 0;
         $steps = 0;
         $audit = 0;
+        $aggregated = 0;
         $afterFinishedAt = null;
         $afterId = null;
 
@@ -76,7 +95,7 @@ final class FlowPruner
                     ->whereIn('run_id', $runIds)
                     ->count();
 
-                /** @var object{id:mixed, finished_at:mixed} $last */
+                /** @var \stdClass $last */
                 $last = $batch->last();
                 $afterFinishedAt = (string) $last->finished_at;
                 $afterId = (string) $last->id;
@@ -84,7 +103,11 @@ final class FlowPruner
                 continue;
             }
 
-            $connection->transaction(function (ConnectionInterface $connection) use ($runIds, &$runs, &$steps, &$audit): void {
+            // Aggregate and delete in ONE transaction: a failure leaves both
+            // the runs and the counts as they were.
+            $connection->transaction(function (ConnectionInterface $connection) use ($runIds, &$runs, &$steps, &$audit, &$aggregated): void {
+                $aggregated += $this->aggregate($connection, $runIds);
+
                 $steps += (int) $connection->table('flow_run_nodes')
                     ->whereIn('run_id', $runIds)
                     ->delete();
@@ -99,11 +122,90 @@ final class FlowPruner
             });
         }
 
-        return new FlowPruneResult($runs, $steps, $audit);
+        return new FlowPruneResult($runs, $steps, $audit, $aggregated);
     }
 
     /**
-     * @return Collection<int, object{id:mixed, finished_at:mixed}>
+     * Add the outcome of these runs to flow_run_daily_stats, keyed by
+     * definition name, pinned version row (0 = not pinned) and finish day (UTC).
+     *
+     * @param  array<string>  $runIds
+     */
+    private function aggregate(ConnectionInterface $connection, array $runIds): int
+    {
+        $rows = $connection->table('flow_runs')
+            ->select(['definition_name', 'definition_version', 'status', 'finished_at'])
+            ->whereIn('id', $runIds)
+            ->get();
+
+        /** @var array<string, array{name: string, version: int|null, date: string, succeeded: int, failed: int, cancelled: int}> $groups */
+        $groups = [];
+        $counted = 0;
+
+        foreach ($rows as $row) {
+            $column = self::OUTCOME[(string) $row->status] ?? null;
+
+            if ($column === null || $row->finished_at === null) {
+                continue;
+            }
+
+            $version = is_numeric($row->definition_version) ? (int) $row->definition_version : null;
+            $date = CarbonImmutable::parse((string) $row->finished_at)->utc()->toDateString();
+            $key = $row->definition_name."\0".($version ?? '')."\0".$date;
+            $groups[$key] ??= ['name' => (string) $row->definition_name, 'version' => $version, 'date' => $date, 'succeeded' => 0, 'failed' => 0, 'cancelled' => 0];
+            $groups[$key][$column]++;
+            $counted++;
+        }
+
+        $definitionIds = [];
+        $now = CarbonImmutable::now();
+
+        foreach ($groups as $group) {
+            $versionKey = $group['name']."\0".($group['version'] ?? '');
+
+            if (! array_key_exists($versionKey, $definitionIds)) {
+                $definitionIds[$versionKey] = $group['version'] === null ? 0 : (int) ($connection->table('flow_definitions')
+                    ->where('name', $group['name'])
+                    ->where('version', $group['version'])
+                    ->value('id') ?? 0);
+            }
+
+            $definitionId = $definitionIds[$versionKey];
+            $existing = $connection->table('flow_run_daily_stats')
+                ->where('definition_name', $group['name'])
+                ->where('definition_id', $definitionId)
+                ->where('date', $group['date'])
+                ->lockForUpdate()
+                ->first();
+
+            if ($existing === null) {
+                $connection->table('flow_run_daily_stats')->insert([
+                    'definition_name' => $group['name'],
+                    'definition_id' => $definitionId,
+                    'date' => $group['date'],
+                    'succeeded' => $group['succeeded'],
+                    'failed' => $group['failed'],
+                    'cancelled' => $group['cancelled'],
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ]);
+
+                continue;
+            }
+
+            $connection->table('flow_run_daily_stats')->where('id', $existing->id)->update([
+                'succeeded' => (int) $existing->succeeded + $group['succeeded'],
+                'failed' => (int) $existing->failed + $group['failed'],
+                'cancelled' => (int) $existing->cancelled + $group['cancelled'],
+                'updated_at' => $now,
+            ]);
+        }
+
+        return $counted;
+    }
+
+    /**
+     * @return Collection<int, \stdClass>
      */
     private function matchingRunIdBatch(
         ConnectionInterface $connection,

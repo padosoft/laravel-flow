@@ -10,6 +10,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Sleep;
 use Padosoft\LaravelFlow\ApprovalTokenManager;
 use Padosoft\LaravelFlow\Broadcasting\GraphProgressBroadcaster;
+use Padosoft\LaravelFlow\Contracts\ApproverResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
@@ -18,6 +19,7 @@ use Padosoft\LaravelFlow\Executor\Nodes\ApprovalGateNode;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Graph\Connection;
 use Padosoft\LaravelFlow\Graph\GraphNode;
+use Padosoft\LaravelFlow\Node\DeclaresTimeout;
 use Padosoft\LaravelFlow\Node\FlowNodeHandler;
 use Padosoft\LaravelFlow\Node\NodeContext;
 use Padosoft\LaravelFlow\Node\NodeResult;
@@ -59,6 +61,13 @@ final class NodeExecutor
         // max_inline_delay_seconds). 0 = never sleep: any real wait fails the
         // node, telling the caller to run it queued.
         private readonly int $maxInlineDelaySeconds = 0,
+        // Interrupt a QUEUED node attempt with SIGALRM when its timeout is up
+        // (needs ext-pcntl; laravel-flow.executor.preemptive_timeout). Off, or
+        // without pcntl, or on the synchronous runner, the timeout is checked
+        // cooperatively when the attempt returns.
+        private readonly bool $preemptiveTimeouts = true,
+        private readonly ?GraphEvents $events = null,
+        private readonly ?ApproverResolver $approverResolver = null,
     ) {}
 
     /**
@@ -94,6 +103,7 @@ final class NodeExecutor
         int $sequence,
         ?FlowStore $store,
         bool $queued = false,
+        ?RunScope $scope = null,
     ): NodeExecution {
         $startedAt = ($this->clock)();
 
@@ -113,7 +123,7 @@ final class NodeExecutor
                 'duration_ms' => $this->durationMs($startedAt, $finishedAt),
             ]);
 
-            return new NodeExecution($node->id, NodeState::Failed, [], $e);
+            return $this->finished($runId, $node, $scope, new NodeExecution($node->id, NodeState::Failed, [], $e, errorMessage: $this->redactedOrNull($e->getMessage())), 0, $this->durationMs($startedAt, $finishedAt));
         }
 
         $routed = $this->router->route($resolved->definition, $node, $connectionsIntoNode, $upstreamOutputs);
@@ -129,7 +139,7 @@ final class NodeExecutor
                 'duration_ms' => 0,
             ]);
 
-            return new NodeExecution($node->id, NodeState::InvalidInput, [], $routed->violation);
+            return $this->finished($runId, $node, $scope, new NodeExecution($node->id, NodeState::InvalidInput, [], $routed->violation, errorMessage: $this->redactedOrNull($routed->violation?->getMessage())), 0, 0);
         }
 
         $definition = $resolved->definition;
@@ -184,11 +194,24 @@ final class NodeExecutor
                     'duration_ms' => $this->durationMs($startedAt, $finishedAt),
                 ]);
 
-                return new NodeExecution($node->id, NodeState::Succeeded, $hit->outputs, null);
+                return $this->finished($runId, $node, $scope, new NodeExecution($node->id, NodeState::Succeeded, $hit->outputs, null), 0, $this->durationMs($startedAt, $finishedAt));
             }
         }
 
-        $context = new NodeContext($runId, $definitionName, $node->id, $routed->inputs, $dryRun, $queued);
+        $context = new NodeContext(
+            $runId,
+            $definitionName,
+            $node->id,
+            $routed->inputs,
+            $dryRun,
+            $queued,
+            $scope->runInput ?? [],
+            $scope->executionContext ?? [],
+            $scope->metadata ?? [],
+            // Stable across a run and its retries: same root run, same node.
+            hash('sha256', ($scope->rootRunId ?? $runId).'|'.$node->id),
+            $scope?->maxFanOut,
+        );
         // A node with no #[Retry] falls back to the executor-wide default
         // (laravel-flow.executor.default_tries/default_backoff_seconds/
         // node_timeout_seconds), not a hard-coded single-attempt/no-timeout
@@ -203,7 +226,7 @@ final class NodeExecutor
         while (true) {
             $attemptStartedAt = ($this->clock)();
             $attempts++;
-            $result = $this->runAttempt($resolved->handler, $context, $policy, $attemptStartedAt);
+            $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $attemptStartedAt);
 
             // A success/paused/skipped attempt, or an exhausted retry budget,
             // is terminal. `Failed -> Running` retry re-entry stays inline.
@@ -216,7 +239,9 @@ final class NodeExecutor
             if ($policy->isExhausted($attempts)) {
                 // Dead-letter only when a real retry budget (tries > 1) was
                 // exhausted; a single-attempt node that fails is just Failed.
-                $state = $policy->tries() > 1 ? NodeState::DeadLetter : $this->stateFor($result);
+                $state = $policy->tries() > 1 && ! $result->error instanceof NodeTimeoutException
+                    ? NodeState::DeadLetter
+                    : $this->stateFor($result);
 
                 break;
             }
@@ -314,6 +339,8 @@ final class NodeExecutor
         // the token must already exist by the time that event is observable —
         // never announce a pause before the thing it is pausing FOR exists.
         $issuedApprovalToken = null;
+        /** @var list<array{type: string, id: string}> $approvers */
+        $approvers = [];
 
         if ($state === NodeState::Paused
             && $this->approvalTokens !== null
@@ -321,10 +348,11 @@ final class NodeExecutor
             && $resolved->definition->handlerClass === ApprovalGateNode::class
         ) {
             try {
+                $approvers = $this->approverResolver?->approversFor($runId, $node->id, $node->config) ?? [];
                 $issuedApprovalToken = $this->approvalTokens->issue($runId, $node->id, [
                     'definition_name' => $definitionName,
                     'node_id' => $node->id,
-                ]);
+                ], $approvers);
             } catch (Throwable $e) {
                 // The node itself already paused successfully — an
                 // approval-infrastructure failure must not fail it. Log only
@@ -360,6 +388,11 @@ final class NodeExecutor
             ...($resumeAt !== null ? ['resume_at' => $resumeAt] : []),
         ]);
 
+        // Announced after the paused row is durable (the token already exists).
+        if ($issuedApprovalToken !== null) {
+            $this->events?->approvalRequested($runId, $node->id, $approvers, $issuedApprovalToken->expiresAt);
+        }
+
         // Populate the cache after a fresh success (redaction gate + skip-on-
         // divergence enforced inside NodeCache::put()). Best-effort: a failed
         // cache write must not fail a node whose handler already succeeded.
@@ -386,32 +419,159 @@ final class NodeExecutor
             }
         }
 
-        return new NodeExecution($node->id, $state, $result->success ? $result->outputs : [], $result->error, $issuedApprovalToken, $activePorts, $resumeAt);
+        return $this->finished(
+            $runId,
+            $node,
+            $scope,
+            new NodeExecution($node->id, $state, $result->success ? $result->outputs : [], $result->error, $issuedApprovalToken, $activePorts, $resumeAt, $this->redactedOrNull($result->error?->getMessage())),
+            $attempts,
+            $this->durationMs($startedAt, $finishedAt),
+        );
     }
 
     /**
-     * Run one attempt. A throwing handler becomes a failed result; a
-     * successful attempt that overran `timeout` seconds is treated as failed
-     * (post-hoc wall-clock check — the synchronous runner cannot preempt; true
-     * preemptive timeout is a queue-worker concern).
+     * The redacted message for events, or null when no redactor is wired
+     * (persistence disabled) — an unredacted message never leaves the executor.
      */
-    private function runAttempt(FlowNodeHandler $handler, NodeContext $context, RetryPolicy $policy, DateTimeImmutable $attemptStartedAt): NodeResult
+    private function redactedOrNull(?string $message): ?string
     {
+        if ($message === null || $this->errorMessageRedactor === null || $this->payloadRedactor === null) {
+            return null;
+        }
+
+        return $this->errorMessageRedactor->redact($message, $this->payloadRedactor);
+    }
+
+    /**
+     * Announce a terminal node transition AFTER its row was written (each
+     * caller persists first), then hand the execution back.
+     */
+    private function finished(string $runId, GraphNode $node, ?RunScope $scope, NodeExecution $execution, int $attempts, ?int $durationMs): NodeExecution
+    {
+        $this->events?->nodeFinished(
+            $runId,
+            $node->id,
+            $node->type,
+            $scope->metadata ?? [],
+            $execution->state,
+            $attempts,
+            $durationMs,
+            $execution->error,
+            $execution->errorMessage,
+        );
+
+        return $execution;
+    }
+
+    /**
+     * Effective per-attempt timeout in seconds (0 = none):
+     * {@see DeclaresTimeout} > config.retry.timeout > #[Retry(timeout:)] >
+     * executor.node_timeout_seconds (the last three are already merged into
+     * the policy).
+     */
+    private function timeoutFor(FlowNodeHandler $handler, RetryPolicy $policy): int
+    {
+        if ($handler instanceof DeclaresTimeout) {
+            return max(0, $handler->timeoutSeconds());
+        }
+
+        return $policy->timeout();
+    }
+
+    /**
+     * Run one attempt. A throwing handler becomes a failed result. A queued
+     * attempt of a node that DECLARES its timeout ({@see DeclaresTimeout}) is
+     * interrupted by SIGALRM when pcntl is available (a config/#[Retry]
+     * timeout keeps the 2.x cooperative check); otherwise a successful attempt that overran the timeout is
+     * turned into a failure after the fact (cooperative check).
+     */
+    private function runAttempt(FlowNodeHandler $handler, NodeContext $context, int $timeout, DateTimeImmutable $attemptStartedAt): NodeResult
+    {
+        if ($timeout > 0 && $context->queued && $this->preemptiveTimeouts && $handler instanceof DeclaresTimeout && function_exists('pcntl_alarm') && function_exists('pcntl_signal_get_handler')) {
+            return $this->runWithAlarm($handler, $context, $timeout);
+        }
+
         try {
             $result = $handler->execute($context);
         } catch (Throwable $e) {
             return NodeResult::failed($e);
         }
 
-        if ($policy->timeout() > 0 && $result->success) {
+        if ($timeout > 0 && $result->success) {
             $elapsed = (float) ($this->clock)()->format('U.u') - (float) $attemptStartedAt->format('U.u');
 
-            if ($elapsed > $policy->timeout()) {
-                return NodeResult::failed(new NodeTimeoutException(sprintf('Node exceeded its %d second timeout.', $policy->timeout())));
+            if ($elapsed > $timeout) {
+                return NodeResult::failed(new NodeTimeoutException($timeout));
             }
         }
 
         return $result;
+    }
+
+    /**
+     * Preemptive timeout. The queue worker already uses SIGALRM for its own
+     * `--timeout`: its handler and remaining alarm are saved, the alarm is
+     * armed for whichever deadline comes first, and both are put back in
+     * `finally` (the worker's alarm minus the time spent here). When the
+     * worker's deadline is the earlier one, its own handler is invoked.
+     */
+    /**
+     * Hand a signal on to a previously installed handler (e.g. the queue
+     * worker's own timeout handler), which receives the signal number and info.
+     *
+     * @param  callable(int, mixed): mixed  $handler
+     */
+    private static function forwardSignal(callable $handler, int $signal, mixed $info): void
+    {
+        $handler($signal, $info);
+    }
+
+    private function runWithAlarm(FlowNodeHandler $handler, NodeContext $context, int $timeout): NodeResult
+    {
+        $previousHandler = pcntl_signal_get_handler(SIGALRM);
+        $previousAsync = pcntl_async_signals(true);
+        $previousAlarm = pcntl_alarm(0);
+        $startedAt = hrtime(true);
+        $workerFirst = $previousAlarm > 0 && $previousAlarm < $timeout;
+
+        $workerPending = $workerFirst;
+
+        pcntl_signal(SIGALRM, static function (int $signal, mixed $info = null) use ($timeout, $startedAt, $previousHandler, &$workerPending): void {
+            if ($workerPending) {
+                // The worker's deadline came first: let its handler act, then
+                // arm the rest of this node's own timeout.
+                $workerPending = false;
+
+                if (is_callable($previousHandler)) {
+                    self::forwardSignal($previousHandler, $signal, $info);
+                }
+
+                $elapsed = (int) floor((hrtime(true) - $startedAt) / 1_000_000_000);
+                pcntl_alarm(max(1, $timeout - $elapsed));
+
+                return;
+            }
+
+            throw new NodeTimeoutException($timeout);
+        });
+        pcntl_alarm($workerFirst ? $previousAlarm : $timeout);
+
+        try {
+            return $handler->execute($context);
+        } catch (Throwable $e) {
+            return NodeResult::failed($e);
+        } finally {
+            pcntl_alarm(0);
+            pcntl_signal(SIGALRM, $previousHandler);
+            pcntl_async_signals($previousAsync);
+
+            // Re-arm the worker's alarm with what is left of it, unless it
+            // already fired (and its handler ran) while this node was running.
+            if ($previousAlarm > 0 && (! $workerFirst || $workerPending)) {
+                $elapsed = (int) floor((hrtime(true) - $startedAt) / 1_000_000_000);
+                pcntl_alarm(max(1, $previousAlarm - $elapsed));
+            }
+        }
     }
 
     /**
@@ -431,7 +591,7 @@ final class NodeExecutor
         }
 
         if (! $result->success) {
-            return NodeState::Failed;
+            return $result->error instanceof NodeTimeoutException ? NodeState::TimedOut : NodeState::Failed;
         }
 
         return $result->dryRunSkipped ? NodeState::Skipped : NodeState::Succeeded;

@@ -360,6 +360,26 @@ final class PersistenceMigrationTest extends PersistenceTestCase
         $this->assertFalse(Schema::hasColumn('flow_runs', 'replayed_from_run_id'));
     }
 
+    public function test_v3_migration_adds_metadata_context_limits_queue_and_root_columns(): void
+    {
+        Schema::create('flow_runs', function (Blueprint $table): void {
+            $table->string('id', 36)->primary();
+        });
+
+        $migration = require __DIR__.'/../../../database/migrations/2026_12_12_000001_add_v3_columns_to_flow_runs.php';
+        $migration->up();
+
+        foreach (['metadata', 'execution_context', 'limits', 'queue', 'root_run_id'] as $column) {
+            $this->assertTrue(Schema::hasColumn('flow_runs', $column), $column);
+        }
+
+        $migration->down();
+
+        foreach (['metadata', 'execution_context', 'limits', 'queue', 'root_run_id'] as $column) {
+            $this->assertFalse(Schema::hasColumn('flow_runs', $column), $column);
+        }
+    }
+
     public function test_definition_version_migration_adds_columns_to_existing_flow_runs_table(): void
     {
         Schema::create('flow_runs', function (Blueprint $table): void {

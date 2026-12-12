@@ -100,7 +100,9 @@ final class PruneFlowRunsCommand extends Command
             $cutoff->format(DATE_ATOM),
         );
 
-        $this->info($dryRun ? $summary.' No rows were deleted.' : $summary);
+        $this->info($dryRun
+            ? $summary.' No rows were deleted.'
+            : $summary.sprintf(' %d run(s) added to the daily statistics (flow_run_daily_stats).', $result->aggregatedRuns));
 
         return self::SUCCESS;
     }

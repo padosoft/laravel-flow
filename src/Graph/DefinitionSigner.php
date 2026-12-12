@@ -42,7 +42,7 @@ final class DefinitionSigner
      */
     public function sign(string $checksum): ?string
     {
-        if (! $this->isEnabled()) {
+        if ($this->secret === null || $this->secret === '') {
             return null;
         }
 

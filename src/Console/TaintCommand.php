@@ -6,6 +6,7 @@ namespace Padosoft\LaravelFlow\Console;
 
 use Illuminate\Console\Command;
 use JsonException;
+use Padosoft\LaravelFlow\Console\Concerns\ReadsStringInput;
 use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
 use Padosoft\LaravelFlow\Graph\Exceptions\DefinitionNotFoundException;
 use Padosoft\LaravelFlow\Graph\Exceptions\InvalidGraphException;
@@ -33,6 +34,8 @@ use Padosoft\LaravelFlow\Provenance\TaintViolation;
  */
 final class TaintCommand extends Command
 {
+    use ReadsStringInput;
+
     /**
      * @var string
      */
@@ -48,7 +51,7 @@ final class TaintCommand extends Command
 
     public function handle(DefinitionRepository $definitions, TaintAnalyzer $analyzer, GraphSerializer $serializer): int
     {
-        $name = (string) $this->argument('name');
+        $name = $this->stringArgument('name');
         $version = $this->option('version');
 
         try {

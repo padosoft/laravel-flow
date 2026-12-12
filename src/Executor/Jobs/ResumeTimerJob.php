@@ -7,9 +7,11 @@ namespace Padosoft\LaravelFlow\Executor\Jobs;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Bus\Dispatcher as BusDispatcher;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
+use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Queue\ShouldQueueAfterCommit;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Support\Facades\Date;
+use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
 use Padosoft\LaravelFlow\Executor\NodeExecutor;
 use Padosoft\LaravelFlow\Executor\TimerResumer;
 use Padosoft\LaravelFlow\Node\NodeResult;
@@ -33,17 +35,32 @@ final class ResumeTimerJob implements ShouldQueueAfterCommit
     use InteractsWithQueue;
     use Queueable;
 
+    /**
+     * @param  array<string, mixed>  $executionContext  host context of the run; restored before any query
+     */
     public function __construct(
         public string $runId,
         public string $nodeId,
         ?string $queue = null,
+        public array $executionContext = [],
     ) {
         if ($queue !== null) {
             $this->onQueue($queue);
         }
     }
 
-    public function handle(TimerResumer $resumer, BusDispatcher $bus, ConfigRepository $config): void
+    public function handle(ExecutionContextResolver $context, Container $container): void
+    {
+        $context->restore($this->executionContext, function () use ($container): void {
+            $this->process(
+                $container->make(TimerResumer::class),
+                $container->make(BusDispatcher::class),
+                $container->make(ConfigRepository::class),
+            );
+        });
+    }
+
+    private function process(TimerResumer $resumer, BusDispatcher $bus, ConfigRepository $config): void
     {
         $outcome = $resumer->resume($this->runId, $this->nodeId);
 
@@ -54,7 +71,7 @@ final class ResumeTimerJob implements ShouldQueueAfterCommit
         $remaining = max(1, $outcome->dueAt->getTimestamp() - Date::now()->getTimestamp());
         $cap = max(1, (int) $config->get('laravel-flow.executor.timer_max_job_delay_seconds', 900));
 
-        $bus->dispatch((new self($this->runId, $this->nodeId, $this->queue))->delay(min($remaining, $cap)));
+        $bus->dispatch((new self($this->runId, $this->nodeId, $this->queue, $this->executionContext))->delay(min($remaining, $cap)));
     }
 
     private function runsOnSyncDriver(ConfigRepository $config): bool

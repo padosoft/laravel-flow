@@ -55,12 +55,12 @@ final class NodeResolver
             throw new InvalidNodeDefinitionException("Legacy node [{$node->id}] is missing a string 'handler' config value.");
         }
 
-        $definition = LegacyStepNodeAdapter::definitionFor($node->type, $handlerClass);
-        $step = $this->container->make($handlerClass);
-
-        if (! $step instanceof FlowStepHandler) {
+        if (! is_a($handlerClass, FlowStepHandler::class, true)) {
             throw new InvalidNodeDefinitionException("Legacy handler [{$handlerClass}] for node [{$node->id}] must implement ".FlowStepHandler::class.'.');
         }
+
+        $definition = LegacyStepNodeAdapter::definitionFor($node->type, $handlerClass);
+        $step = $this->container->make($handlerClass);
 
         return new ResolvedNode($definition, new LegacyStepNodeAdapter($step));
     }

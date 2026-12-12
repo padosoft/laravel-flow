@@ -5,6 +5,9 @@
          colors="true"
          cacheDirectory=".phpunit.cache"
          defaultTestSuite="Unit">
+    <php>
+        <ini name="memory_limit" value="1G"/>
+    </php>
     <testsuites>
         <!-- Default suite: offline. Pure in-memory engine + stubs. CI runs this. -->
         <testsuite name="Unit">

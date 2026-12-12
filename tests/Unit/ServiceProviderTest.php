@@ -165,6 +165,18 @@ final class ServiceProviderTest extends TestCase
             realpath($packageRoot.'/database/migrations/2026_09_28_000002_add_resume_at_to_flow_run_nodes.php'),
             $migrationSources,
         );
+        $this->assertContains(
+            realpath($packageRoot.'/database/migrations/2026_12_12_000001_add_v3_columns_to_flow_runs.php'),
+            $migrationSources,
+        );
+        $this->assertContains(
+            realpath($packageRoot.'/database/migrations/2026_12_12_000002_add_approvers_to_flow_approvals.php'),
+            $migrationSources,
+        );
+        $this->assertContains(
+            realpath($packageRoot.'/database/migrations/2026_12_12_000003_create_flow_run_daily_stats_table.php'),
+            $migrationSources,
+        );
     }
 
     public function test_deliver_webhook_outbox_command_is_registered(): void

@@ -20,7 +20,7 @@
         }
     ],
     "require": {
-        "php": "^8.3",
+        "php": "^8.5",
         "illuminate/broadcasting": "^13.0",
         "illuminate/cache": "^13.0",
         "illuminate/console": "^13.0",
@@ -33,7 +33,7 @@
         "laravel/pint": "^1.18",
         "orchestra/testbench": "^11.0",
         "phpstan/phpstan": "^2.0",
-        "phpunit/phpunit": "^11.5|^12.5"
+        "phpunit/phpunit": "^12.5"
     },
     "suggest": {
         "padosoft/laravel-patent-box-tracker": "Tracks R&D activity (Italian Patent Box) across repositories that depend on laravel-flow — useful when flow definitions are part of a tax-deductible R&D project."
@@ -58,13 +58,13 @@
             }
         }
     },
-    "minimum-stability": "dev",
+    "minimum-stability": "stable",
     "prefer-stable": true,
     "config": {
         "sort-packages": true
     },
     "scripts": {
-        "analyse": "phpstan analyse --no-progress --memory-limit=512M",
+        "analyse": "phpstan analyse --no-progress --memory-limit=1G",
         "format:test": "pint --test",
         "quality": [
             "@format:test",

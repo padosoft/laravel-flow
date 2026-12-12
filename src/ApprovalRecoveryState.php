@@ -20,6 +20,7 @@ final readonly class ApprovalRecoveryState
         public int $approvalIndex,
         public FlowStep $approvalStep,
         public FlowRunNodeRecord $approvalStepRecord,
+        public int $approvalSequence,
         public array $completedSteps,
         public FlowContext $context,
         public FlowDefinition $definition,

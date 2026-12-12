@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Padosoft\LaravelFlow\Tests\Unit\Executor;
 
 use Illuminate\Bus\Dispatcher;
-use Illuminate\Contracts\Bus\Dispatcher as BusDispatcher;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Database\ConnectionResolverInterface;
 use Illuminate\Support\Carbon;
@@ -438,11 +437,7 @@ final class TimerResumeTest extends PersistenceTestCase
         $config->set('laravel-flow.executor.timer_max_job_delay_seconds', 900);
         Bus::fake();
 
-        (new ResumeTimerJob($runId, 't'))->handle(
-            $this->app->make(TimerResumer::class),
-            $this->app->make(BusDispatcher::class),
-            $config,
-        );
+        $this->app->call([new ResumeTimerJob($runId, 't'), 'handle']);
 
         Bus::assertDispatched(ResumeTimerJob::class, static fn (ResumeTimerJob $job): bool => $job->delay === 900);
     }
@@ -453,11 +448,7 @@ final class TimerResumeTest extends PersistenceTestCase
         $config = $this->app->make(ConfigRepository::class);
         Bus::fake();
 
-        (new ResumeTimerJob($runId, 't'))->handle(
-            $this->app->make(TimerResumer::class),
-            $this->app->make(BusDispatcher::class),
-            $config,
-        );
+        $this->app->call([new ResumeTimerJob($runId, 't'), 'handle']);
 
         Bus::assertNotDispatched(ResumeTimerJob::class);
     }

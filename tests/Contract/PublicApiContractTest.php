@@ -53,6 +53,21 @@ final class PublicApiContractTest extends TestCase
         yield 'FlowStepFailed event' => ['Padosoft\\LaravelFlow\\Events\\FlowStepFailed'];
         yield 'FlowCompensated event' => ['Padosoft\\LaravelFlow\\Events\\FlowCompensated'];
         yield 'FlowPaused event' => ['Padosoft\\LaravelFlow\\Events\\FlowPaused'];
+        foreach (['RunStarted', 'RunSucceeded', 'RunFailed', 'NodeSucceeded', 'NodeFailed', 'NodeTimedOut', 'ApprovalRequested', 'ApprovalExpired'] as $event) {
+            yield "{$event} event (3.0)" => ['Padosoft\\LaravelFlow\\Events\\'.$event];
+        }
+
+        yield 'ExecutionContextResolver contract (3.0)' => ['Padosoft\\LaravelFlow\\Contracts\\ExecutionContextResolver'];
+        yield 'ApproverResolver contract (3.0)' => ['Padosoft\\LaravelFlow\\Contracts\\ApproverResolver'];
+        yield 'ApproverAwareApprovalRepository contract (3.0)' => ['Padosoft\\LaravelFlow\\Contracts\\ApproverAwareApprovalRepository'];
+        yield 'ConditionFieldResolver contract (3.0)' => ['Padosoft\\LaravelFlow\\Contracts\\ConditionFieldResolver'];
+        yield 'NullContextResolver (3.0)' => ['Padosoft\\LaravelFlow\\Context\\NullContextResolver'];
+        yield 'AllowTokenHolderApproverResolver (3.0)' => ['Padosoft\\LaravelFlow\\Approval\\AllowTokenHolderApproverResolver'];
+        yield 'ConditionEvaluator (3.0)' => ['Padosoft\\LaravelFlow\\Conditions\\ConditionEvaluator'];
+        yield 'InputPathFieldResolver (3.0)' => ['Padosoft\\LaravelFlow\\Conditions\\InputPathFieldResolver'];
+        yield 'InvalidConditionException (3.0)' => ['Padosoft\\LaravelFlow\\Conditions\\InvalidConditionException'];
+        yield 'ApproverNotAllowedException (3.0)' => ['Padosoft\\LaravelFlow\\Exceptions\\ApproverNotAllowedException'];
+        yield 'FlowLimitExceededException (3.0)' => ['Padosoft\\LaravelFlow\\Exceptions\\FlowLimitExceededException'];
 
         yield 'FlowException' => ['Padosoft\\LaravelFlow\\Exceptions\\FlowException'];
         yield 'FlowInputException' => ['Padosoft\\LaravelFlow\\Exceptions\\FlowInputException'];
@@ -144,6 +159,13 @@ final class PublicApiContractTest extends TestCase
             'redeliverWebhook',
             'cancel',
             'replay',
+            // 3.0
+            'dispatchDefinition',
+            'runDefinition',
+            'dryRunDefinition',
+            'retryRun',
+            'rerunNode',
+            'cancelRun',
         ]);
     }
 

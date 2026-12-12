@@ -7,6 +7,7 @@ namespace Padosoft\LaravelFlow\Console;
 use Illuminate\Console\Command;
 use Illuminate\Database\QueryException;
 use JsonException;
+use Padosoft\LaravelFlow\Console\Concerns\ReadsStringInput;
 use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Exceptions\FlowNotRegisteredException;
@@ -27,6 +28,8 @@ use Throwable;
  */
 final class ReplayFlowRunCommand extends Command
 {
+    use ReadsStringInput;
+
     /**
      * @var string
      */
@@ -46,7 +49,7 @@ final class ReplayFlowRunCommand extends Command
             return self::FAILURE;
         }
 
-        $runId = (string) $this->argument('runId');
+        $runId = $this->stringArgument('runId');
 
         try {
             /** @var FlowStore $store */
@@ -110,7 +113,7 @@ final class ReplayFlowRunCommand extends Command
             return self::FAILURE;
         }
 
-        $this->warnAboutDrift($definition, $steps->all(), $original);
+        $this->warnAboutDrift($definition, array_values($steps->all()), $original);
 
         try {
             $run = $flow->execute(

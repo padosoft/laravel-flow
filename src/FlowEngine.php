@@ -12,14 +12,17 @@ use Illuminate\Contracts\Bus\Dispatcher as BusDispatcher;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Concurrency\Driver as ConcurrencyDriver;
+use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Database\QueryException;
 use InvalidArgumentException;
 use JsonException;
 use Padosoft\LaravelFlow\Contracts\ApprovalRepository;
+use Padosoft\LaravelFlow\Contracts\ApproverResolver;
 use Padosoft\LaravelFlow\Contracts\ConditionalRunRepository;
 use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
+use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Contracts\RedactorAwareFlowStore;
@@ -29,18 +32,23 @@ use Padosoft\LaravelFlow\Events\FlowStepCompleted;
 use Padosoft\LaravelFlow\Events\FlowStepFailed;
 use Padosoft\LaravelFlow\Events\FlowStepStarted;
 use Padosoft\LaravelFlow\Exceptions\ApprovalPersistenceException;
+use Padosoft\LaravelFlow\Exceptions\ApproverNotAllowedException;
 use Padosoft\LaravelFlow\Exceptions\FlowCompensationException;
 use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
 use Padosoft\LaravelFlow\Exceptions\FlowInputException;
 use Padosoft\LaravelFlow\Exceptions\FlowNotRegisteredException;
 use Padosoft\LaravelFlow\Exceptions\PersistenceUnavailableException;
+use Padosoft\LaravelFlow\Executor\DefinitionPin;
 use Padosoft\LaravelFlow\Executor\GraphApprovalCoordinator;
 use Padosoft\LaravelFlow\Executor\GraphRunner;
 use Padosoft\LaravelFlow\Executor\GraphRunResult;
 use Padosoft\LaravelFlow\Executor\Jobs\CoordinatorJob;
 use Padosoft\LaravelFlow\Executor\QueueGraphCoordinator;
+use Padosoft\LaravelFlow\Executor\RunRetrier;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Executor\State\RunState;
+use Padosoft\LaravelFlow\Graph\Exceptions\DefinitionLifecycleException;
+use Padosoft\LaravelFlow\Graph\Exceptions\DefinitionNotFoundException;
 use Padosoft\LaravelFlow\Graph\Exceptions\DefinitionSignatureException;
 use Padosoft\LaravelFlow\Graph\Exceptions\InvalidGraphException;
 use Padosoft\LaravelFlow\Graph\GraphDefinition;
@@ -278,7 +286,7 @@ class FlowEngine
      */
     public function runGraph(GraphDefinition $graph, array $input, ?FlowExecutionOptions $options = null, string $definitionName = 'graph'): GraphRunResult
     {
-        return $this->graphRunner()->run($graph, $input, $options, false, $definitionName);
+        return $this->graphRunner()->run($graph, $input, $this->withConfiguredLimits($options), false, $definitionName, $this->contextResolver()->capture());
     }
 
     /**
@@ -288,7 +296,56 @@ class FlowEngine
      */
     public function dryRunGraph(GraphDefinition $graph, array $input, ?FlowExecutionOptions $options = null, string $definitionName = 'graph'): GraphRunResult
     {
-        return $this->graphRunner()->run($graph, $input, $options, true, $definitionName);
+        return $this->graphRunner()->run($graph, $input, $this->withConfiguredLimits($options), true, $definitionName, $this->contextResolver()->capture());
+    }
+
+    /**
+     * Child run of a fan-out / sub-flow node (synchronous path) with the
+     * given root, so its nodes keep the same idempotency keys when a retry
+     * respawns it.
+     *
+     * @internal used by the control nodes; not part of the public API
+     *
+     * @param  array<string, mixed>  $input
+     */
+    public function runChildGraph(GraphDefinition $graph, array $input, FlowExecutionOptions $options, string $definitionName, string $rootRunId): GraphRunResult
+    {
+        return $this->graphRunner()->run($graph, $input, $this->withConfiguredLimits($options), false, $definitionName, $this->contextResolver()->capture(), null, $rootRunId);
+    }
+
+    /**
+     * Queued counterpart of {@see self::runChildGraph()}.
+     *
+     * @internal used by the control nodes; not part of the public API
+     *
+     * @param  array<string, mixed>  $input
+     */
+    public function dispatchChildGraph(GraphDefinition $graph, array $input, FlowExecutionOptions $options, string $definitionName, string $rootRunId): string
+    {
+        return $this->dispatchGraphPinned($graph, $input, $options, $definitionName, null, $rootRunId);
+    }
+
+    /**
+     * Fill the limits the caller left unset from `laravel-flow.limits.*`.
+     */
+    private function withConfiguredLimits(?FlowExecutionOptions $options): FlowExecutionOptions
+    {
+        /** @var ConfigRepository $config */
+        $config = $this->container->make(ConfigRepository::class);
+        $positive = static fn (mixed $value): ?int => is_numeric($value) && (int) $value >= 1 ? (int) $value : null;
+
+        return ($options ?? new FlowExecutionOptions)->withLimitDefaults(
+            $positive($config->get('laravel-flow.limits.max_steps')),
+            $positive($config->get('laravel-flow.limits.max_fan_out')),
+        );
+    }
+
+    private function contextResolver(): ExecutionContextResolver
+    {
+        /** @var ExecutionContextResolver $resolver */
+        $resolver = $this->container->make(ExecutionContextResolver::class);
+
+        return $resolver;
     }
 
     private function graphRunner(): GraphRunner
@@ -309,13 +366,95 @@ class FlowEngine
      */
     public function dispatchGraph(GraphDefinition $graph, array $input, ?FlowExecutionOptions $options = null, string $definitionName = 'graph'): string
     {
+        return $this->dispatchGraphPinned($graph, $input, $options, $definitionName, null);
+    }
+
+    /**
+     * Queue a run of a persisted graph definition. `$definitionId` is the
+     * definition NAME (string) or the id of any `flow_definitions` row of it
+     * (int); `$version` null runs the latest PUBLISHED version, an explicit
+     * version must be published. The run is pinned to that version
+     * (`definition_version` / `definition_checksum`). Returns the run id.
+     *
+     * @param  array<string, mixed>  $input
+     *
+     * @throws DefinitionNotFoundException
+     * @throws DefinitionLifecycleException
+     */
+    public function dispatchDefinition(int|string $definitionId, ?int $version, array $input, ?FlowExecutionOptions $options = null): string
+    {
+        [$stored, $graph] = $this->resolveStoredDefinition($definitionId, $version);
+
+        return $this->dispatchGraphPinned($graph, $input, $options, $stored->name, new DefinitionPin($stored->version, $stored->checksum));
+    }
+
+    /**
+     * Run a persisted graph definition synchronously (same resolution rules
+     * as {@see self::dispatchDefinition()}).
+     *
+     * @param  array<string, mixed>  $input
+     */
+    public function runDefinition(int|string $definitionId, ?int $version, array $input, ?FlowExecutionOptions $options = null): GraphRunResult
+    {
+        [$stored, $graph] = $this->resolveStoredDefinition($definitionId, $version);
+
+        return $this->graphRunner()->run($graph, $input, $this->withConfiguredLimits($options), false, $stored->name, $this->contextResolver()->capture(), new DefinitionPin($stored->version, $stored->checksum));
+    }
+
+    /**
+     * Dry-run a persisted graph definition (writes no rows; same resolution
+     * rules as {@see self::dispatchDefinition()}).
+     *
+     * @param  array<string, mixed>  $input
+     */
+    public function dryRunDefinition(int|string $definitionId, ?int $version, array $input, ?FlowExecutionOptions $options = null): GraphRunResult
+    {
+        [$stored, $graph] = $this->resolveStoredDefinition($definitionId, $version);
+
+        return $this->graphRunner()->run($graph, $input, $this->withConfiguredLimits($options), true, $stored->name, $this->contextResolver()->capture());
+    }
+
+    /**
+     * @return array{0: StoredDefinition, 1: GraphDefinition}
+     */
+    private function resolveStoredDefinition(int|string $definitionId, ?int $version): array
+    {
+        /** @var DefinitionRepository $definitions */
+        $definitions = $this->container->make(DefinitionRepository::class);
+        $name = is_int($definitionId) ? $definitions->findById($definitionId)->name : $definitionId;
+
+        if ($version === null) {
+            $stored = $definitions->latest($name, StoredDefinition::STATUS_PUBLISHED);
+
+            if ($stored === null) {
+                throw DefinitionNotFoundException::noPublishedVersion($name);
+            }
+        } else {
+            $stored = $definitions->find($name, $version);
+
+            if ($stored->status !== StoredDefinition::STATUS_PUBLISHED) {
+                throw new DefinitionLifecycleException($name, $version, $stored->status, 'run');
+            }
+        }
+
+        return [$stored, (new GraphSerializer)->fromArray($stored->graph)];
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     */
+    private function dispatchGraphPinned(GraphDefinition $graph, array $input, ?FlowExecutionOptions $options, string $definitionName, ?DefinitionPin $pin, ?string $rootRunId = null): string
+    {
         if ($this->storeForExecution(false) === null) {
             throw new FlowExecutionException('Queued graph execution requires persistence to be enabled.');
         }
 
+        $options = $this->withConfiguredLimits($options);
+        $executionContext = $this->contextResolver()->capture();
+
         /** @var QueueGraphCoordinator $coordinator */
         $coordinator = $this->container->make(QueueGraphCoordinator::class);
-        $runId = $coordinator->start($graph, $input, $options, $definitionName);
+        $runId = $coordinator->start($graph, $input, $options, $definitionName, $executionContext, $pin, $rootRunId);
 
         /** @var BusDispatcher $bus */
         $bus = $this->container->make(BusDispatcher::class);
@@ -324,10 +463,12 @@ class FlowEngine
             graph: $graph,
             definitionName: $definitionName,
             input: $input,
-            queue: $this->executorQueue(),
+            queue: $options->queue ?? $this->executorQueue(),
             lockStore: $this->executorLockStore(),
             lockSeconds: $this->executorLockSeconds(),
             lockRetrySeconds: $this->executorLockRetrySeconds(),
+            executionContext: $executionContext,
+            metadata: $options->metadata,
         ));
 
         return $runId;
@@ -472,6 +613,116 @@ class FlowEngine
             // caller can map to a retryable 503 rather than a 409 state conflict.
             throw new PersistenceUnavailableException('Webhook redelivery failed.', previous: $e);
         }
+    }
+
+    /**
+     * Alias of {@see self::cancel()} (3.0 naming used by the host packages).
+     *
+     * @param  array<string, mixed>  $actor
+     */
+    public function cancelRun(string $runId, array $actor = []): FlowRun
+    {
+        return $this->cancel($runId, $actor);
+    }
+
+    /**
+     * Retry a finished graph run as a NEW queued run: same pinned version,
+     * input and execution context; linked through `replayed_from_run_id`
+     * (source) and `root_run_id` (first run of the chain). Without
+     * `$fromNodeId` every node that succeeded is copied (not re-executed)
+     * and the rest runs again; with it, that node and its descendants run
+     * again and every other succeeded node is copied. Returns the new run id.
+     *
+     * @param  array<string, mixed>  $actor  recorded in metadata.retry and the `retry_requested` audit row
+     */
+    public function retryRun(string $runId, ?string $fromNodeId = null, array $actor = []): string
+    {
+        return $this->startRetry($runId, RunRetrier::MODE_RETRY, $fromNodeId, $actor);
+    }
+
+    /**
+     * Run ONE node of a finished graph run again, as a new queued run: its
+     * predecessors' outputs are copied, its descendants are `skipped`.
+     * Returns the new run id.
+     *
+     * @param  array<string, mixed>  $actor
+     */
+    public function rerunNode(string $runId, string $nodeId, array $actor = []): string
+    {
+        return $this->startRetry($runId, RunRetrier::MODE_RERUN_NODE, $nodeId, $actor);
+    }
+
+    /**
+     * @param  array<string, mixed>  $actor
+     */
+    private function startRetry(string $runId, string $mode, ?string $nodeId, array $actor): string
+    {
+        $store = $this->storeForExecution(false);
+
+        if ($store === null) {
+            throw new FlowExecutionException('Retrying a run requires persistence to be enabled.');
+        }
+
+        $source = $this->findRunRecordOrFail($store, $runId);
+        $plan = (new RunRetrier)->plan($source, $store->runNodes()->forRun($runId), $mode, $nodeId);
+        $graph = $plan['graph'];
+
+        $metadata = is_array($source->metadata) ? $source->metadata : [];
+        $metadata['retry'] = ['of' => $source->id, 'from_node' => $nodeId, 'actor' => $actor];
+        $limits = is_array($source->limits) ? $source->limits : [];
+        $options = FlowExecutionOptions::make(
+            correlationId: $source->correlation_id,
+            replayedFromRunId: $source->id,
+            subject: $source->subject,
+            maxSteps: isset($limits['max_steps']) && is_int($limits['max_steps']) ? $limits['max_steps'] : null,
+            maxFanOut: isset($limits['max_fan_out']) && is_int($limits['max_fan_out']) ? $limits['max_fan_out'] : null,
+            metadata: $metadata,
+            queue: $source->queue,
+        );
+        $input = is_array($source->input) ? $source->input : [];
+        $executionContext = is_array($source->execution_context) ? $source->execution_context : [];
+        $definitionName = (string) $source->definition_name;
+        $pin = new DefinitionPin((int) $source->definition_version, (string) $source->definition_checksum);
+
+        /** @var QueueGraphCoordinator $coordinator */
+        $coordinator = $this->container->make(QueueGraphCoordinator::class);
+        $newRunId = $coordinator->start(
+            $graph,
+            $input,
+            $options,
+            $definitionName,
+            $executionContext,
+            $pin,
+            is_string($source->root_run_id) && $source->root_run_id !== '' ? $source->root_run_id : $source->id,
+            $plan['seeds'],
+        );
+
+        if ($this->auditEnabled()) {
+            $store->audit()->append(
+                runId: $newRunId,
+                event: 'retry_requested',
+                payload: ['of' => $source->id, 'mode' => $mode, 'node_id' => $nodeId, 'actor' => $actor],
+                stepName: $nodeId,
+                occurredAt: $this->now(),
+            );
+        }
+
+        /** @var BusDispatcher $bus */
+        $bus = $this->container->make(BusDispatcher::class);
+        $bus->dispatch(new CoordinatorJob(
+            runId: $newRunId,
+            graph: $graph,
+            definitionName: $definitionName,
+            input: $input,
+            queue: $options->queue ?? $this->executorQueue(),
+            lockStore: $this->executorLockStore(),
+            lockSeconds: $this->executorLockSeconds(),
+            lockRetrySeconds: $this->executorLockRetrySeconds(),
+            executionContext: $executionContext,
+            metadata: $options->metadata,
+        ));
+
+        return $newRunId;
     }
 
     /**
@@ -1298,9 +1549,46 @@ class FlowEngine
         [$store, $redactor] = $this->approvalDecisionStore();
         $approval = $this->approvalDecisionRecord($tokenHash);
 
+        // Approver binding: checked BEFORE the lock and the token consume, so
+        // a refused actor leaves the token pending for the rightful approver.
+        $this->assertActorMayDecide($approval, $actor, $store);
+
         return $this->withApprovalDecisionLock($tokenHash, $decision, $approval, $store, function () use ($tokenHash, $decision, $payload, $actor, $store, $redactor): FlowRun {
             return $this->decideApprovalWithLock($tokenHash, $decision, $payload, $actor, $store, $redactor);
         });
+    }
+
+    /**
+     * @param  array<string, mixed>  $actor
+     */
+    private function assertActorMayDecide(FlowApprovalRecord $approval, array $actor, FlowStore $store): void
+    {
+        /** @var ApproverResolver $resolver */
+        $resolver = $this->container->make(ApproverResolver::class);
+        $config = $this->approvalGateConfig($this->approvalRunRecord($approval, $store), $approval->step_name);
+
+        if (! $resolver->canApprove($actor, $approval->run_id, $approval->step_name, $config)) {
+            throw new ApproverNotAllowedException($approval->run_id, $approval->step_name);
+        }
+    }
+
+    /**
+     * The gate node's config from the run's pinned graph; [] for a v1 run or
+     * a graph that cannot be read (the resolver then decides on [] alone).
+     *
+     * @return array<string, mixed>
+     */
+    private function approvalGateConfig(FlowRunRecord $run, string $nodeId): array
+    {
+        if (! is_array($run->graph) || $run->graph === []) {
+            return [];
+        }
+
+        try {
+            return (new GraphSerializer)->fromArray($run->graph)->node($nodeId)->config ?? [];
+        } catch (Throwable) {
+            return [];
+        }
     }
 
     private function approvalDecisionRecord(string $tokenHash): FlowApprovalRecord
@@ -1788,7 +2076,7 @@ class FlowEngine
 
         $redactor = $this->redactorForExecution();
 
-        return [$this->storeWithExecutionRedactor($store, $redactor), $redactor];
+        return [$this->storeWithExecutionRedactor($store, $redactor) ?? $store, $redactor];
     }
 
     /**
@@ -1990,7 +2278,7 @@ class FlowEngine
                     $store,
                     $run,
                     $state->approvalStep,
-                    $state->approvalStepRecord->sequence,
+                    $state->approvalSequence,
                     $state->context,
                     $result,
                     $startedAt,
@@ -2049,7 +2337,7 @@ class FlowEngine
                 $run,
                 $store,
                 $state->approvalStep,
-                $state->approvalStepRecord->sequence,
+                $state->approvalSequence,
                 FlowStepResult::failed($e),
                 $startedAt,
                 $this->now(),
@@ -2067,7 +2355,7 @@ class FlowEngine
             $contextAfterStep,
             $completedSteps,
             $state->approvalIndex + 1,
-            $state->approvalStepRecord->sequence,
+            $state->approvalSequence,
             $store,
             $redactor,
         );
@@ -2150,7 +2438,7 @@ class FlowEngine
                     $store,
                     $run,
                     $state->approvalStep,
-                    $state->approvalStepRecord->sequence,
+                    $state->approvalSequence,
                     $state->context,
                     $result,
                     $startedAt,
@@ -2212,7 +2500,7 @@ class FlowEngine
                 $run,
                 $store,
                 $state->approvalStep,
-                $state->approvalStepRecord->sequence,
+                $state->approvalSequence,
                 $result,
                 $startedAt,
                 $finishedAt,
@@ -2306,6 +2594,7 @@ class FlowEngine
         $context = new FlowContext($runRecord->id, $definition->name, $input, [], (bool) $runRecord->dry_run);
         $completedSteps = [];
         $approvalStepRecord = null;
+        $approvalSequence = 0;
         $expectedIndex = 0;
         $retryCompletedSteps = [];
         $retryContext = $context;
@@ -2314,6 +2603,15 @@ class FlowEngine
         $pausedDownstreamStep = null;
 
         foreach ($this->stepRecordsForRun($store, $runRecord->id) as $stepRecord) {
+            $sequence = $stepRecord->sequence;
+
+            if ($sequence === null) {
+                throw new FlowExecutionException(sprintf(
+                    'Cannot resume approval because persisted step [%s] has no sequence.',
+                    $stepRecord->node_id,
+                ));
+            }
+
             $result = $this->flowStepResultFromRecord($stepRecord);
 
             if ($result instanceof FlowStepResult) {
@@ -2355,7 +2653,7 @@ class FlowEngine
                 $completedSteps[] = $definition->steps[$stepIndex];
                 $retryCompletedSteps = $completedSteps;
                 $retryContext = $context;
-                $retrySequence = $stepRecord->sequence;
+                $retrySequence = $sequence;
                 $retryStartIndex = $stepIndex + 1;
                 $expectedIndex++;
 
@@ -2364,11 +2662,12 @@ class FlowEngine
 
             if ($stepIndex === $approvalIndex) {
                 $approvalStepRecord = $stepRecord;
+                $approvalSequence = $sequence;
 
                 if ($stepRecord->status === 'succeeded') {
                     $retryContext = $context->withStepOutput($stepRecord->node_id, $stepRecord->outputs ?? []);
                     $retryCompletedSteps = [...$completedSteps, $approvalStep];
-                    $retrySequence = $stepRecord->sequence;
+                    $retrySequence = $sequence;
                     $retryStartIndex = $approvalIndex + 1;
                 } elseif (! in_array($stepRecord->status, ['paused', 'failed'], true)) {
                     throw new FlowExecutionException(sprintf(
@@ -2398,7 +2697,7 @@ class FlowEngine
             }
 
             if ($stepRecord->status === 'running' && $runRecord->status === FlowRun::STATUS_RUNNING) {
-                $retrySequence = max(0, $stepRecord->sequence - 1);
+                $retrySequence = max(0, $sequence - 1);
                 $retryStartIndex = $stepIndex;
                 $expectedIndex++;
 
@@ -2418,7 +2717,7 @@ class FlowEngine
             }
 
             $retryCompletedSteps[] = $definition->steps[$stepIndex];
-            $retrySequence = $stepRecord->sequence;
+            $retrySequence = $sequence;
             $retryStartIndex = $stepIndex + 1;
             $expectedIndex++;
         }
@@ -2435,6 +2734,7 @@ class FlowEngine
             approvalIndex: $approvalIndex,
             approvalStep: $approvalStep,
             approvalStepRecord: $approvalStepRecord,
+            approvalSequence: $approvalSequence,
             completedSteps: $completedSteps,
             context: $context,
             definition: $definition,

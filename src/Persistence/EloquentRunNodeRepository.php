@@ -75,12 +75,12 @@ final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, R
         // ASC, PostgreSQL sorts NULL LAST by default. The explicit CASE WHEN
         // guarantees the documented "null sorts before sequenced rows"
         // contract identically across every driver Laravel supports.
-        return $this->newModel()->newQuery()
-            ->where('run_id', $runId)
-            ->orderByRaw('CASE WHEN sequence IS NULL THEN 0 ELSE 1 END')
+        $query = $this->newModel()->newQuery()->where('run_id', $runId);
+        $query->orderByRaw('CASE WHEN sequence IS NULL THEN 0 ELSE 1 END')
             ->orderBy('sequence')
-            ->orderBy('id')
-            ->get();
+            ->orderBy('id');
+
+        return $query->get();
     }
 
     public function states(string $runId): array

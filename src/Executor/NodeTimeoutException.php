@@ -7,11 +7,14 @@ namespace Padosoft\LaravelFlow\Executor;
 use RuntimeException;
 
 /**
- * Raised when a node's successful attempt overran its configured `timeout`
- * (post-hoc wall-clock check in the synchronous runner). Surfaces as the failed
- * attempt's error so the retry/dead-letter machinery treats it like any other
- * failure.
+ * A node attempt ran past its timeout; the node ends `timed_out`.
  *
- * @internal
+ * @api
  */
-final class NodeTimeoutException extends RuntimeException {}
+final class NodeTimeoutException extends RuntimeException
+{
+    public function __construct(public readonly int $seconds, ?string $message = null)
+    {
+        parent::__construct($message ?? sprintf('Node exceeded its %d second timeout.', $seconds));
+    }
+}

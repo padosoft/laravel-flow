@@ -6,6 +6,7 @@ namespace Padosoft\LaravelFlow\Console;
 
 use Illuminate\Console\Command;
 use JsonException;
+use Padosoft\LaravelFlow\Console\Concerns\ReadsStringInput;
 use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
 use Padosoft\LaravelFlow\FlowEngine;
 use Throwable;
@@ -15,6 +16,8 @@ use Throwable;
  */
 abstract class ApprovalDecisionCommand extends Command
 {
+    use ReadsStringInput;
+
     /**
      * @return array<int|string, mixed>
      */
@@ -45,7 +48,7 @@ abstract class ApprovalDecisionCommand extends Command
 
     protected function handleDecision(callable $decision): int
     {
-        $token = trim((string) $this->argument('token'));
+        $token = trim($this->stringArgument('token'));
 
         if ($token === '') {
             $this->error('Approval token must not be blank.');

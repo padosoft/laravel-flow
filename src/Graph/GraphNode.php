@@ -16,15 +16,18 @@ use InvalidArgumentException;
  */
 final class GraphNode
 {
+    /** @var array{x: int|float, y: int|float}|null */
+    public readonly ?array $position;
+
     /**
      * @param  array<string, mixed>  $config
-     * @param  array{x: int|float, y: int|float}|null  $position
+     * @param  array<mixed>|null  $position  must carry int|float `x` and `y`
      */
     public function __construct(
         public readonly string $id,
         public readonly string $type,
         public readonly array $config = [],
-        public readonly ?array $position = null,
+        ?array $position = null,
     ) {
         if (trim($this->id) === '') {
             throw new InvalidArgumentException('Graph node id must not be empty.');
@@ -34,10 +37,19 @@ final class GraphNode
             throw new InvalidArgumentException('Graph node type must not be empty.');
         }
 
-        $isCoordinate = static fn (mixed $v): bool => is_int($v) || is_float($v);
+        if ($position === null) {
+            $this->position = null;
 
-        if ($this->position !== null && (! $isCoordinate($this->position['x'] ?? null) || ! $isCoordinate($this->position['y'] ?? null))) {
+            return;
+        }
+
+        $x = $position['x'] ?? null;
+        $y = $position['y'] ?? null;
+
+        if (! (is_int($x) || is_float($x)) || ! (is_int($y) || is_float($y))) {
             throw new InvalidArgumentException("Graph node [{$this->id}] position must carry int|float x and y.");
         }
+
+        $this->position = ['x' => $x, 'y' => $y];
     }
 }

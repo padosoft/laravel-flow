@@ -52,10 +52,10 @@ final class EloquentAuditRepository implements AuditRepository
 
     public function forRun(string $runId): Collection
     {
-        return $this->newModel()->newQuery()
-            ->where('run_id', $runId)
-            ->orderBy('id')
-            ->get();
+        $query = $this->newModel()->newQuery()->where('run_id', $runId);
+        $query->orderBy('id');
+
+        return $query->get();
     }
 
     private function newModel(): FlowAuditRecord

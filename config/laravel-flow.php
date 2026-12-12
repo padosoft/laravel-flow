@@ -1,6 +1,9 @@
 <?php
 
 declare(strict_types=1);
+use Padosoft\LaravelFlow\Approval\AllowTokenHolderApproverResolver;
+use Padosoft\LaravelFlow\Conditions\InputPathFieldResolver;
+use Padosoft\LaravelFlow\Context\NullContextResolver;
 
 $queueLockSeconds = env('LARAVEL_FLOW_QUEUE_LOCK_SECONDS', 3600);
 $queueLockRetrySeconds = env('LARAVEL_FLOW_QUEUE_LOCK_RETRY_SECONDS', 30);
@@ -25,6 +28,34 @@ return [
     |
     */
     'default_storage' => env('LARAVEL_FLOW_STORAGE', null),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Execution context (tenant)
+    |--------------------------------------------------------------------------
+    |
+    | Class implementing Contracts\ExecutionContextResolver. capture() runs when
+    | a run starts; restore() wraps every queued job, timer and retry so a
+    | multi-tenant host switches to the right tenant BEFORE any query.
+    |
+    */
+    'context_resolver' => NullContextResolver::class,
+
+    /*
+    |--------------------------------------------------------------------------
+    | Run limits
+    |--------------------------------------------------------------------------
+    |
+    | Defaults for FlowExecutionOptions::$maxSteps (nodes executed per run) and
+    | $maxFanOut (items a single foreach/map node may fan out to). Null = no
+    | limit. Options passed to a run win over these values; the effective
+    | limits are stored on flow_runs.limits.
+    |
+    */
+    'limits' => [
+        'max_steps' => ($maxSteps = env('LARAVEL_FLOW_MAX_STEPS')) !== null ? (int) $maxSteps : null,
+        'max_fan_out' => ($maxFanOut = env('LARAVEL_FLOW_MAX_FAN_OUT')) !== null ? (int) $maxFanOut : null,
+    ],
 
     'persistence' => [
         'enabled' => env('LARAVEL_FLOW_PERSISTENCE_ENABLED', false),
@@ -91,6 +122,15 @@ return [
         'token_ttl_minutes' => is_numeric($approvalTokenTtlMinutes) && (int) $approvalTokenTtlMinutes >= 1
             ? (int) $approvalTokenTtlMinutes
             : 1440,
+        // Who may decide a flow.approval gate (Contracts\ApproverResolver).
+        // The default lets whoever holds the token decide, as in 2.x.
+        'approver_resolver' => AllowTokenHolderApproverResolver::class,
+    ],
+
+    // flow.conditions: how a leaf's `field` is read (Contracts\ConditionFieldResolver).
+    // The default reads a dotted path from the evaluated data.
+    'conditions' => [
+        'field_resolver' => InputPathFieldResolver::class,
     ],
 
     /*
@@ -284,6 +324,11 @@ return [
     'executor' => [
         'coordinator_timeout_seconds' => (int) env('LARAVEL_FLOW_EXECUTOR_COORDINATOR_TIMEOUT', 120),
         'node_timeout_seconds' => (int) env('LARAVEL_FLOW_EXECUTOR_NODE_TIMEOUT', 300),
+        // Interrupt a queued attempt of a node that declares its timeout
+        // (Node\DeclaresTimeout) with SIGALRM (needs ext-pcntl). Off, without
+        // pcntl, or for node_timeout_seconds / #[Retry(timeout:)], the timeout is
+        // checked when the attempt returns (2.x). Either way the node ends `timed_out`.
+        'preemptive_timeout' => (bool) env('LARAVEL_FLOW_EXECUTOR_PREEMPTIVE_TIMEOUT', true),
         // Queued-graph node lock. Null keys inherit the v1 `queue.*` lock config
         // (which itself falls back to cache.default / sane TTLs), so configuring
         // `queue.lock_store` covers queued graphs too; set these only to override.

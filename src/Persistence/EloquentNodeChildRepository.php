@@ -146,11 +146,12 @@ final class EloquentNodeChildRepository implements NodeChildRepository
 
     public function forParent(string $runId, string $parentNodeId): Collection
     {
-        return $this->newModel()->newQuery()
+        $query = $this->newModel()->newQuery()
             ->where('run_id', $runId)
-            ->where('parent_node_id', $parentNodeId)
-            ->orderBy('child_index')
-            ->get();
+            ->where('parent_node_id', $parentNodeId);
+        $query->orderBy('child_index');
+
+        return $query->get();
     }
 
     /**

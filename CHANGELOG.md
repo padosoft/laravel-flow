@@ -6,6 +6,42 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [3.0.0] — 2026-12-12
+
+3.0 is what a host application needs to run user-built automations on top of the graph engine: persisted definitions run by id, a host context (the tenant) carried into every job, per-run limits, preemptive timeouts, observability events, approval gates bound to approvers, a nested AND/OR conditions node, retries that never repeat a succeeded node, and pruning that keeps daily statistics. See [`docs/UPGRADE.md`](docs/UPGRADE.md#v2x--v30) before upgrading.
+
+### Breaking
+
+- **PHP 8.5** and `minimum-stability: stable` are required (the CI matrix is PHP 8.5 only).
+- **`NodeState::TimedOut`** (`timed_out`) is a new case: an exhaustive `match` on `NodeState` must handle it.
+- **`Contracts\DefinitionRepository::findById(int $id): StoredDefinition`** is a new method: a custom repository must implement it.
+- **Queued jobs**: `CoordinatorJob::handle()`, `NodeJob::handle()` and `ResumeTimerJob::handle()` now take `(ExecutionContextResolver, Container)` and resolve their services inside the restored context. Call them through the container (`$app->call([$job, 'handle'])`), never directly.
+- **Executor internals** gained trailing defaulted parameters (`NodeExecutor`, `GraphRunner::run()`, `QueueGraphCoordinator::start()`, `NodeExecution`, `CoordinatorDecision`, `NodeContext`).
+- **`NodeTimeoutException`** is now `final` and takes `int $seconds` (it carries `$seconds`).
+- **`flow:prune`** now also prunes the graph terminal states `partially_succeeded` and `dead_letter`.
+- **Timeouts**: a node that overruns its timeout now ends `timed_out` (not `failed` / `dead_letter`); it is interrupted mid-attempt only when it implements `Node\DeclaresTimeout`.
+- **Child runs** (`flow.foreach`, `flow.map`, `flow.subflow`) inherit the parent's metadata, queue and limits and get a root derived from the parent (stable idempotency keys across retries).
+
+### Added
+
+- **Persisted definitions**: `FlowEngine::dispatchDefinition()`, `runDefinition()`, `dryRunDefinition()` take `int|string $definitionId` (a string is the name, an int the id of any version row) and `?int $version` (null = latest published); the run is pinned to that version (`definition_version`, `definition_checksum`).
+- **Execution context**: `Contracts\ExecutionContextResolver` (`capture()`, `restore()`), default `Context\NullContextResolver`, config `context_resolver`. The context is captured at dispatch, stored on `flow_runs.execution_context` and restored before any query in every job, timer and retry.
+- **Execution options**: `FlowExecutionOptions::$maxSteps`, `$maxFanOut`, `$metadata` (stored on `flow_runs.metadata`, carried by the events), `$queue`.
+- **Limits**: `max_steps` and `max_fan_out` per run (config `limits.*` as defaults); a refused node fails with `FlowLimitExceededException` and the run ends `failed`.
+- **Queue per node**: `Node\DeclaresQueue::queue(): ?string`.
+- **Preemptive timeout**: `Node\DeclaresTimeout::timeoutSeconds(): int`; a queued attempt is interrupted by `SIGALRM` (ext-pcntl, `executor.preemptive_timeout`), the worker's own alarm and handler are restored; otherwise the timeout is checked when the attempt returns. The node ends `timed_out`.
+- **Events** (`final readonly`, `@api`): `RunStarted`, `RunSucceeded`, `RunFailed`, `NodeSucceeded`, `NodeFailed`, `NodeTimedOut` (all with the run metadata, emitted once per transition after it is durable, also on the queued executor), `ApprovalRequested`, `ApprovalExpired`. Error messages in events are redacted.
+- **Approvers**: `Contracts\ApproverResolver` (`approversFor()`, `canApprove()`), default `Approval\AllowTokenHolderApproverResolver`, config `approval.approver_resolver`; `resume`/`reject`/`resumeByHash`/`rejectByHash` throw `ApproverNotAllowedException` before consuming the token; `flow_approvals.approvers` stores who may decide (optional `Contracts\ApproverAwareApprovalRepository`).
+- **Conditions**: built-in `flow.conditions` node (outputs `true` / `false`, data passed unchanged), pure `Conditions\ConditionEvaluator` (nested `and`/`or` up to depth 3; `eq`, `neq`, `in`, `not_in`, `gt`, `gte`, `lt`, `lte`, `between`, `not_between`, `contains`, `starts_with`, `before`, `after`, `within_days`, `is_true`, `is_false`, `is_empty`), `Contracts\ConditionFieldResolver` with default `InputPathFieldResolver`, config `conditions.field_resolver`; `GraphValidator` rejects a malformed group at publish.
+- **Retries**: `FlowEngine::retryRun(string $runId, ?string $fromNodeId = null, array $actor = [])` and `rerunNode(string $runId, string $nodeId, array $actor = [])` start a new queued run linked by `replayed_from_run_id` and `root_run_id`; succeeded nodes are copied, not re-executed. `NodeContext::$idempotencyKey` = sha256(root run id | node id), identical across retries. `FlowEngine::cancelRun()` is an alias of `cancel()`.
+- **NodeContext** exposes `runInput`, `executionContext`, `metadata`, `idempotencyKey` (and `maxFanOut` for control nodes).
+- **Daily statistics**: `flow:prune` adds each pruned chunk to `flow_run_daily_stats` (definition name, version row id, UTC day, succeeded/failed/cancelled) in the same transaction; `FlowPruneResult::$aggregatedRuns`.
+- **Migrations**: `2026_12_12_000001_add_v3_columns_to_flow_runs` (metadata, execution_context, limits, queue, root_run_id), `2026_12_12_000002_add_approvers_to_flow_approvals`, `2026_12_12_000003_create_flow_run_daily_stats_table`.
+
+### Changed
+
+- PHPStan runs at level 8 with no baseline.
+
 ## [2.6.0] — 2026-09-27
 
 Two additive primitives that let a satellite package ship a real condition node and a real delay node — the `padosoft/laravel-flow-connect` v1.1 nodes. Both are strictly opt-in: a graph that uses neither behaves exactly as in 2.5.

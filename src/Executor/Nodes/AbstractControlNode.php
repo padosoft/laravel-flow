@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Padosoft\LaravelFlow\Executor\Nodes;
 
+use Padosoft\LaravelFlow\Exceptions\FlowLimitExceededException;
 use Padosoft\LaravelFlow\Executor\ChildFlowRunner;
 use Padosoft\LaravelFlow\Graph\GraphDefinition;
 use Padosoft\LaravelFlow\Node\FlowNodeHandler;
@@ -63,6 +64,10 @@ abstract class AbstractControlNode implements FlowNodeHandler
             // path must NOT pause here: with zero children spawned nothing would
             // ever finalize to drive the join, so the parent run would be stranded
             // in `paused` forever.
+            if ($context->maxFanOut !== null && count($childInputs) > $context->maxFanOut) {
+                return NodeResult::failed(new FlowLimitExceededException(FlowLimitExceededException::MAX_FAN_OUT, $context->maxFanOut, count($childInputs)));
+            }
+
             if ($childInputs === []) {
                 return NodeResult::success(['results' => []]);
             }
@@ -117,11 +122,14 @@ abstract class AbstractControlNode implements FlowNodeHandler
         return $inputs;
     }
 
+    /**
+     * @return int<1, max>
+     */
     protected function maxConcurrency(NodeContext $context): int
     {
         $max = $context->inputs['maxConcurrency'] ?? 1;
 
-        return is_numeric($max) && (int) $max >= 1 ? (int) $max : 1;
+        return is_numeric($max) ? max(1, (int) $max) : 1;
     }
 
     /**

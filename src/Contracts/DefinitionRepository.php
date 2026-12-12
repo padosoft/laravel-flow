@@ -63,6 +63,13 @@ interface DefinitionRepository
     public function find(string $name, int $version): StoredDefinition;
 
     /**
+     * Find one version row by its primary key (`flow_definitions.id`).
+     *
+     * @throws DefinitionNotFoundException
+     */
+    public function findById(int $id): StoredDefinition;
+
+    /**
      * Latest version by number; optionally constrained to a status.
      * Null when no matching version exists.
      *

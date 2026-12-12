@@ -53,9 +53,10 @@ final class ExecutorApiContractTest extends TestCase
         $this->assertSame('blocked', NodeState::Blocked->value);
         $this->assertSame('invalid_input', NodeState::InvalidInput->value);
         $this->assertSame('dead_letter', NodeState::DeadLetter->value);
+        $this->assertSame('timed_out', NodeState::TimedOut->value);
 
         $this->assertSame(
-            ['pending', 'running', 'paused', 'succeeded', 'failed', 'skipped', 'blocked', 'invalid_input', 'dead_letter'],
+            ['pending', 'running', 'paused', 'succeeded', 'failed', 'skipped', 'blocked', 'invalid_input', 'dead_letter', 'timed_out'],
             array_map(static fn (NodeState $c): string => $c->value, NodeState::cases()),
         );
     }
@@ -160,11 +161,15 @@ final class ExecutorApiContractTest extends TestCase
         sort($methods);
         $this->assertSame(['dueTimers', 'isResumedTimer', 'pendingTimer', 'resumeTimer'], $methods);
 
-        // NodeExecutor's new constructor argument is trailing and defaulted.
+        // NodeExecutor's newer constructor arguments are trailing and defaulted.
         $ctor = (new ReflectionClass(NodeExecutor::class))->getConstructor();
-        $last = $ctor?->getParameters()[count($ctor->getParameters()) - 1];
-        $this->assertSame('maxInlineDelaySeconds', $last?->getName());
-        $this->assertTrue($last->isDefaultValueAvailable());
+        $params = $ctor?->getParameters() ?? [];
+        $names = array_map(static fn (\ReflectionParameter $p): string => $p->getName(), $params);
+        $this->assertSame(['maxInlineDelaySeconds', 'preemptiveTimeouts', 'events', 'approverResolver'], array_slice($names, -4));
+
+        foreach (array_slice($params, -4) as $param) {
+            $this->assertTrue($param->isDefaultValueAvailable(), $param->getName());
+        }
     }
 
     public function test_broadcasting_payload_shape_is_pinned(): void

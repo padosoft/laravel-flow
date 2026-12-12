@@ -45,6 +45,9 @@ abstract class PersistenceTestCase extends TestCase
             require __DIR__.'/../../../database/migrations/2026_08_23_000001_add_subject_to_flow_runs_table.php',
             require __DIR__.'/../../../database/migrations/2026_09_28_000001_add_active_ports_to_flow_run_nodes.php',
             require __DIR__.'/../../../database/migrations/2026_09_28_000002_add_resume_at_to_flow_run_nodes.php',
+            require __DIR__.'/../../../database/migrations/2026_12_12_000001_add_v3_columns_to_flow_runs.php',
+            require __DIR__.'/../../../database/migrations/2026_12_12_000002_add_approvers_to_flow_approvals.php',
+            require __DIR__.'/../../../database/migrations/2026_12_12_000003_create_flow_run_daily_stats_table.php',
         ];
         $this->dropFlowTables();
     }

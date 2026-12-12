@@ -397,7 +397,7 @@ final class GraphSaga
 
         // The context's `inputs` deliberately carry the node's recorded OUTPUTS:
         // compensation undoes what the node produced (see CompensatableNode).
-        $handler->compensate(new NodeContext($runId, $definitionName, $node->id, $outputs, false, $queued));
+        $handler->compensate(new NodeContext($runId, $definitionName, $node->id, $outputs, false, $queued, $runInput));
     }
 
     /**

@@ -155,10 +155,12 @@ final class GraphApprovalCoordinator
             graph: $graph,
             definitionName: (string) $run->definition_name,
             input: is_array($run->input) ? $run->input : [],
-            queue: $this->queue,
+            queue: $run->queue ?? $this->queue,
             lockStore: $this->lockStore,
             lockSeconds: $this->lockSeconds,
             lockRetrySeconds: $this->lockRetrySeconds,
+            executionContext: is_array($run->execution_context) ? $run->execution_context : [],
+            metadata: is_array($run->metadata) ? $run->metadata : [],
         ));
 
         return $this->store->runs()->find($run->id) ?? $run;

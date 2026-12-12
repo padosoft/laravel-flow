@@ -149,14 +149,14 @@ Plenty of tools cover *some* of this. None ship the whole set as one fluent, Lar
 
 ---
 
-## See it: the companion admin panel
+## See it: Laravel Flow Studio
 
-The package itself is **headless** — there is no embedded UI. A full-featured web admin panel ships
-separately as [`padosoft/laravel-flow-admin`](https://github.com/padosoft/laravel-flow-admin), built on
-the package's stable headless dashboard contracts (`FlowDashboardReadModel` + `DashboardActionAuthorizer`).
-It surfaces runs, approvals, failures, the webhook outbox and operational KPIs.
+The package itself is **headless** — there is no embedded UI. The visual editor ships separately as
+[`padosoft/laravel-flow-studio`](https://github.com/padosoft/laravel-flow-studio) with the React package `@padosoft/flow-studio`:
+drag-and-drop graph editing, nested AND/OR conditions, draft/publish with versions, dry-run and a run timeline
+with retry and rerun of a single node. It replaces the former `padosoft/laravel-flow-admin`, which is deprecated.
 
-![laravel-flow — companion admin dashboard](/assets/laravel-flow-admin-dashboard.png)
+![Laravel Flow Studio](https://raw.githubusercontent.com/padosoft/laravel-flow-studio/main/docs/screenshots/studio.png)
 
 ---
 

@@ -300,6 +300,32 @@ class FlowEngine
     }
 
     /**
+     * Child run of a fan-out / sub-flow node (synchronous path) with the
+     * given root, so its nodes keep the same idempotency keys when a retry
+     * respawns it.
+     *
+     * @internal used by the control nodes; not part of the public API
+     *
+     * @param  array<string, mixed>  $input
+     */
+    public function runChildGraph(GraphDefinition $graph, array $input, FlowExecutionOptions $options, string $definitionName, string $rootRunId): GraphRunResult
+    {
+        return $this->graphRunner()->run($graph, $input, $this->withConfiguredLimits($options), false, $definitionName, $this->contextResolver()->capture(), null, $rootRunId);
+    }
+
+    /**
+     * Queued counterpart of {@see self::runChildGraph()}.
+     *
+     * @internal used by the control nodes; not part of the public API
+     *
+     * @param  array<string, mixed>  $input
+     */
+    public function dispatchChildGraph(GraphDefinition $graph, array $input, FlowExecutionOptions $options, string $definitionName, string $rootRunId): string
+    {
+        return $this->dispatchGraphPinned($graph, $input, $options, $definitionName, null, $rootRunId);
+    }
+
+    /**
      * Fill the limits the caller left unset from `laravel-flow.limits.*`.
      */
     private function withConfiguredLimits(?FlowExecutionOptions $options): FlowExecutionOptions
@@ -417,7 +443,7 @@ class FlowEngine
     /**
      * @param  array<string, mixed>  $input
      */
-    private function dispatchGraphPinned(GraphDefinition $graph, array $input, ?FlowExecutionOptions $options, string $definitionName, ?DefinitionPin $pin): string
+    private function dispatchGraphPinned(GraphDefinition $graph, array $input, ?FlowExecutionOptions $options, string $definitionName, ?DefinitionPin $pin, ?string $rootRunId = null): string
     {
         if ($this->storeForExecution(false) === null) {
             throw new FlowExecutionException('Queued graph execution requires persistence to be enabled.');
@@ -428,7 +454,7 @@ class FlowEngine
 
         /** @var QueueGraphCoordinator $coordinator */
         $coordinator = $this->container->make(QueueGraphCoordinator::class);
-        $runId = $coordinator->start($graph, $input, $options, $definitionName, $executionContext, $pin);
+        $runId = $coordinator->start($graph, $input, $options, $definitionName, $executionContext, $pin, $rootRunId);
 
         /** @var BusDispatcher $bus */
         $bus = $this->container->make(BusDispatcher::class);

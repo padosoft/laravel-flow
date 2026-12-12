@@ -11,6 +11,7 @@ use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\NodeChildRepository;
 use Padosoft\LaravelFlow\Executor\State\RunState;
 use Padosoft\LaravelFlow\FlowEngine;
+use Padosoft\LaravelFlow\FlowExecutionOptions;
 use Padosoft\LaravelFlow\Graph\GraphDefinition;
 use Padosoft\LaravelFlow\Graph\GraphSerializer;
 use RuntimeException;
@@ -111,7 +112,8 @@ final class ChildFlowRunner
         $graph ??= $this->loadGraph($claimed->child_flow, $claimed->child_version);
         $input = is_array($claimed->input) ? $claimed->input : [];
 
-        $childRunId = $this->engine->dispatchGraph($graph, $input, null, $claimed->child_flow);
+        [$options, $root] = $this->childLineage($parentRunId, $parentNodeId, $claimed->child_index);
+        $childRunId = $this->engine->dispatchChildGraph($graph, $input, $options, $claimed->child_flow, $root);
         $this->children->attachChildRun($parentRunId, $parentNodeId, $claimed->child_index, $childRunId);
 
         return true;
@@ -130,7 +132,8 @@ final class ChildFlowRunner
         $this->children->recordPending($parentRunId, $parentNodeId, $childIndex, $flow, $version, $input);
         $this->children->claimNextPending($parentRunId, $parentNodeId, ($this->clock)());
 
-        $result = $this->engine->runGraph($graph, $input, null, $flow);
+        [$options, $root] = $this->childLineage($parentRunId, $parentNodeId, $childIndex);
+        $result = $this->engine->runChildGraph($graph, $input, $options, $flow, $root);
         $now = ($this->clock)();
 
         $this->children->attachChildRun($parentRunId, $parentNodeId, $childIndex, $result->runId);
@@ -140,5 +143,32 @@ final class ChildFlowRunner
             'output' => $result->nodeOutputs,
             'succeeded' => $result->state === RunState::Succeeded,
         ];
+    }
+
+    /**
+     * Options and root for a child run: the parent's metadata, queue and
+     * limits, and a root derived from the parent's root + node + item index
+     * (UUID-shaped, deterministic) — so a retry that respawns the child gives
+     * its nodes the same idempotency keys.
+     *
+     * @return array{0: FlowExecutionOptions, 1: string}
+     */
+    private function childLineage(string $parentRunId, string $parentNodeId, int $childIndex): array
+    {
+        $parent = $this->store->runs()->find($parentRunId);
+        $parentRoot = $parent !== null && is_string($parent->root_run_id) && $parent->root_run_id !== '' ? $parent->root_run_id : $parentRunId;
+        $limits = $parent !== null && is_array($parent->limits) ? $parent->limits : [];
+
+        $options = FlowExecutionOptions::make(
+            maxSteps: isset($limits['max_steps']) && is_int($limits['max_steps']) ? $limits['max_steps'] : null,
+            maxFanOut: isset($limits['max_fan_out']) && is_int($limits['max_fan_out']) ? $limits['max_fan_out'] : null,
+            metadata: $parent !== null && is_array($parent->metadata) ? $parent->metadata : [],
+            queue: $parent?->queue,
+        );
+
+        $hash = hash('sha256', $parentRoot.'|'.$parentNodeId.'|'.$childIndex);
+        $root = sprintf('%s-%s-%s-%s-%s', substr($hash, 0, 8), substr($hash, 8, 4), substr($hash, 12, 4), substr($hash, 16, 4), substr($hash, 20, 12));
+
+        return [$options, $root];
     }
 }

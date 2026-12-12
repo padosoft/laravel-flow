@@ -30,6 +30,9 @@ final class RetryProbeNode implements FlowNodeHandler
     /** @var list<string> */
     public static array $failOn = [];
 
+    /** Fails a child run whose run input `value` equals this. */
+    public static mixed $failOnValue = null;
+
     #[Input(type: PortType::Json, required: false)]
     public array $in = [];
 
@@ -41,6 +44,7 @@ final class RetryProbeNode implements FlowNodeHandler
         self::$invocations = [];
         self::$contexts = [];
         self::$failOn = [];
+        self::$failOnValue = null;
     }
 
     public function execute(NodeContext $context): NodeResult
@@ -48,7 +52,8 @@ final class RetryProbeNode implements FlowNodeHandler
         self::$invocations[$context->nodeId] = (self::$invocations[$context->nodeId] ?? 0) + 1;
         self::$contexts[$context->nodeId][] = $context;
 
-        if (in_array($context->nodeId, self::$failOn, true)) {
+        if (in_array($context->nodeId, self::$failOn, true)
+            || (self::$failOnValue !== null && ($context->runInput['value'] ?? null) === self::$failOnValue)) {
             return NodeResult::failed(new RuntimeException("{$context->nodeId} failed"));
         }
 

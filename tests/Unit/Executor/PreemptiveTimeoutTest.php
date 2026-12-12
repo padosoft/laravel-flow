@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Padosoft\LaravelFlow\Tests\Unit\Executor;
 
 use Illuminate\Support\Facades\DB;
+use Padosoft\LaravelFlow\Executor\NodeExecutor;
 use Padosoft\LaravelFlow\Executor\NodeTimeoutException;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Executor\State\RunState;
@@ -12,6 +13,7 @@ use Padosoft\LaravelFlow\FlowEngine;
 use Padosoft\LaravelFlow\Graph\Connection;
 use Padosoft\LaravelFlow\Graph\GraphDefinition;
 use Padosoft\LaravelFlow\Graph\GraphNode;
+use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\PlainSleepingNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\QueueProbeNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\SleepingNode;
 use Padosoft\LaravelFlow\Tests\Unit\Persistence\PersistenceTestCase;
@@ -23,7 +25,7 @@ final class PreemptiveTimeoutTest extends PersistenceTestCase
         parent::defineEnvironment($app);
         $app['config']->set('queue.default', 'sync');
         $app['config']->set('laravel-flow.persistence.enabled', true);
-        $app['config']->set('laravel-flow.nodes.handlers', [SleepingNode::class, QueueProbeNode::class]);
+        $app['config']->set('laravel-flow.nodes.handlers', [SleepingNode::class, QueueProbeNode::class, PlainSleepingNode::class]);
     }
 
     protected function setUp(): void
@@ -73,6 +75,18 @@ final class PreemptiveTimeoutTest extends PersistenceTestCase
         $this->assertLessThan(3, $elapsedSeconds);
         $this->assertSame('blocked', $this->nodeRow($runId, 'p')->status);
         $this->assertSame(0, QueueProbeNode::count('p'));
+    }
+
+    public function test_config_timeout_without_declares_timeout_stays_cooperative_as_in_2x(): void
+    {
+        $this->app['config']->set('laravel-flow.executor.node_timeout_seconds', 1);
+        $this->app->forgetInstance(NodeExecutor::class);
+        PlainSleepingNode::$finished = false;
+
+        $runId = $this->engine()->dispatchGraph(new GraphDefinition([new GraphNode('s', 'test.plain_sleep')], []), []);
+
+        $this->assertTrue(PlainSleepingNode::$finished, 'only a node that declares its timeout is interrupted');
+        $this->assertSame(NodeState::TimedOut->value, $this->nodeRow($runId, 's')->status);
     }
 
     public function test_cooperative_timeout_without_pcntl_marks_timed_out(): void

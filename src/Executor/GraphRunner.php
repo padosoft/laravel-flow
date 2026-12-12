@@ -53,6 +53,7 @@ final class GraphRunner
         string $definitionName = 'graph',
         array $executionContext = [],
         ?DefinitionPin $pin = null,
+        ?string $rootRunId = null,
     ): GraphRunResult {
         $options ??= new FlowExecutionOptions;
         $store = $dryRun ? null : $this->store;
@@ -68,8 +69,8 @@ final class GraphRunner
         // port (the router only reads config for ports the node actually has).
         $hasIncoming = NodeRouting::nodesWithIncoming($graph);
 
-        $this->persistRunStarted($store, $graph, $runId, $definitionName, $input, $dryRun, $nodesTotal, $startedAt, $options, $executionContext, $pin);
-        $scope = new RunScope($input, $executionContext, $options->metadata, $runId, $options->maxFanOut);
+        $this->persistRunStarted($store, $graph, $runId, $definitionName, $input, $dryRun, $nodesTotal, $startedAt, $options, $executionContext, $pin, $rootRunId);
+        $scope = new RunScope($input, $executionContext, $options->metadata, $rootRunId ?? $runId, $options->maxFanOut);
         $executedNodes = 0;
         $limitHit = false;
         /** @var array<string, string|null> $eventErrors redacted per-node error messages */
@@ -260,6 +261,7 @@ final class GraphRunner
         FlowExecutionOptions $options,
         array $executionContext,
         ?DefinitionPin $pin,
+        ?string $rootRunId = null,
     ): void {
         if ($store === null) {
             return;
@@ -280,7 +282,7 @@ final class GraphRunner
             'metadata' => $options->metadata === [] ? null : $options->metadata,
             'limits' => $options->limits(),
             'queue' => $options->queue,
-            'root_run_id' => $runId,
+            'root_run_id' => $rootRunId ?? $runId,
             'execution_context' => $executionContext === [] ? null : $executionContext,
         ];
 

@@ -480,13 +480,14 @@ final class NodeExecutor
 
     /**
      * Run one attempt. A throwing handler becomes a failed result. A queued
-     * attempt with a timeout is interrupted by SIGALRM when pcntl is
-     * available; otherwise a successful attempt that overran the timeout is
+     * attempt of a node that DECLARES its timeout ({@see DeclaresTimeout}) is
+     * interrupted by SIGALRM when pcntl is available (a config/#[Retry]
+     * timeout keeps the 2.x cooperative check); otherwise a successful attempt that overran the timeout is
      * turned into a failure after the fact (cooperative check).
      */
     private function runAttempt(FlowNodeHandler $handler, NodeContext $context, int $timeout, DateTimeImmutable $attemptStartedAt): NodeResult
     {
-        if ($timeout > 0 && $context->queued && $this->preemptiveTimeouts && function_exists('pcntl_alarm') && function_exists('pcntl_signal_get_handler')) {
+        if ($timeout > 0 && $context->queued && $this->preemptiveTimeouts && $handler instanceof DeclaresTimeout && function_exists('pcntl_alarm') && function_exists('pcntl_signal_get_handler')) {
             return $this->runWithAlarm($handler, $context, $timeout);
         }
 

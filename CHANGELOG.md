@@ -19,6 +19,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Executor internals** gained trailing defaulted parameters (`NodeExecutor`, `GraphRunner::run()`, `QueueGraphCoordinator::start()`, `NodeExecution`, `CoordinatorDecision`, `NodeContext`).
 - **`NodeTimeoutException`** is now `final` and takes `int $seconds` (it carries `$seconds`).
 - **`flow:prune`** now also prunes the graph terminal states `partially_succeeded` and `dead_letter`.
+- **Timeouts**: a node that overruns its timeout now ends `timed_out` (not `failed` / `dead_letter`); it is interrupted mid-attempt only when it implements `Node\DeclaresTimeout`.
+- **Child runs** (`flow.foreach`, `flow.map`, `flow.subflow`) inherit the parent's metadata, queue and limits and get a root derived from the parent (stable idempotency keys across retries).
 
 ### Added
 

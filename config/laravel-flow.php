@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 use Padosoft\LaravelFlow\Approval\AllowTokenHolderApproverResolver;
+use Padosoft\LaravelFlow\Conditions\InputPathFieldResolver;
 use Padosoft\LaravelFlow\Context\NullContextResolver;
 
 $queueLockSeconds = env('LARAVEL_FLOW_QUEUE_LOCK_SECONDS', 3600);
@@ -124,6 +125,12 @@ return [
         // Who may decide a flow.approval gate (Contracts\ApproverResolver).
         // The default lets whoever holds the token decide, as in 2.x.
         'approver_resolver' => AllowTokenHolderApproverResolver::class,
+    ],
+
+    // flow.conditions: how a leaf's `field` is read (Contracts\ConditionFieldResolver).
+    // The default reads a dotted path from the evaluated data.
+    'conditions' => [
+        'field_resolver' => InputPathFieldResolver::class,
     ],
 
     /*

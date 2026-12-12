@@ -17,6 +17,7 @@ use Illuminate\Support\ServiceProvider;
 use InvalidArgumentException;
 use Padosoft\LaravelFlow\Approval\AllowTokenHolderApproverResolver;
 use Padosoft\LaravelFlow\Broadcasting\GraphProgressBroadcaster;
+use Padosoft\LaravelFlow\Conditions\InputPathFieldResolver;
 use Padosoft\LaravelFlow\Console\ApproveFlowCommand;
 use Padosoft\LaravelFlow\Console\DeliverWebhookOutboxCommand;
 use Padosoft\LaravelFlow\Console\ExportFlowDefinitionCommand;
@@ -32,6 +33,7 @@ use Padosoft\LaravelFlow\Context\NullContextResolver;
 use Padosoft\LaravelFlow\Contracts\ApprovalRepository;
 use Padosoft\LaravelFlow\Contracts\ApproverResolver;
 use Padosoft\LaravelFlow\Contracts\AuditRepository;
+use Padosoft\LaravelFlow\Contracts\ConditionFieldResolver;
 use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
 use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
@@ -56,6 +58,7 @@ use Padosoft\LaravelFlow\Executor\NodeCache;
 use Padosoft\LaravelFlow\Executor\NodeExecutor;
 use Padosoft\LaravelFlow\Executor\NodeResolver;
 use Padosoft\LaravelFlow\Executor\Nodes\ApprovalGateNode;
+use Padosoft\LaravelFlow\Executor\Nodes\ConditionsNode;
 use Padosoft\LaravelFlow\Executor\Nodes\ForEachNode;
 use Padosoft\LaravelFlow\Executor\Nodes\MapNode;
 use Padosoft\LaravelFlow\Executor\Nodes\MergeNode;
@@ -108,6 +111,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         ForEachNode::class,
         MapNode::class,
         ApprovalGateNode::class,
+        ConditionsNode::class,
     ];
 
     public function register(): void
@@ -340,6 +344,25 @@ final class LaravelFlowServiceProvider extends ServiceProvider
                 $app,
                 $this->compensationConcurrencyDriver($app, $config),
             );
+        });
+        $this->app->bind(ConditionFieldResolver::class, function (Container $app): ConditionFieldResolver {
+            $class = $app->make(ConfigRepository::class)->get('laravel-flow.conditions.field_resolver');
+
+            if (! is_string($class) || $class === '') {
+                $class = InputPathFieldResolver::class;
+            }
+
+            $resolver = $app->make($class);
+
+            if (! $resolver instanceof ConditionFieldResolver) {
+                throw new InvalidArgumentException(sprintf(
+                    'laravel-flow.conditions.field_resolver [%s] must implement %s.',
+                    $class,
+                    ConditionFieldResolver::class,
+                ));
+            }
+
+            return $resolver;
         });
         $this->app->bind(ApproverResolver::class, function (Container $app): ApproverResolver {
             $class = $app->make(ConfigRepository::class)->get('laravel-flow.approval.approver_resolver');

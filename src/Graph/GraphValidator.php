@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Padosoft\LaravelFlow\Graph;
 
+use Padosoft\LaravelFlow\Conditions\ConditionEvaluator;
+use Padosoft\LaravelFlow\Conditions\InvalidConditionException;
 use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
 use Padosoft\LaravelFlow\Graph\Exceptions\InvalidGraphException;
 use Padosoft\LaravelFlow\Node\Exceptions\UnknownNodeTypeException;
@@ -153,6 +155,20 @@ final class GraphValidator
                 if (! $port->type->validates($value)) {
                     $violations[] = "Config value for input [{$port->key}] on node [{$node->id}] must be of type [{$port->type->value}], got [".get_debug_type($value).'].';
                 }
+            }
+        }
+
+        // flow.conditions: a malformed condition group (unknown operator,
+        // depth, value shape) is rejected at publish, not at the first run.
+        foreach ($graph->nodes as $node) {
+            if ($node->type !== 'flow.conditions' || ! array_key_exists('group', $node->config) || $node->config['group'] === null) {
+                continue;
+            }
+
+            try {
+                ConditionEvaluator::validate(is_array($node->config['group']) ? $node->config['group'] : []);
+            } catch (InvalidConditionException $e) {
+                $violations[] = "Node [{$node->id}]: {$e->getMessage()}";
             }
         }
 

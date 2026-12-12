@@ -45,6 +45,7 @@ use Padosoft\LaravelFlow\Exceptions\FlowInputException;
 use Padosoft\LaravelFlow\Executor\Attributes\Retry;
 use Padosoft\LaravelFlow\Executor\ChildFlowRunner;
 use Padosoft\LaravelFlow\Executor\GraphApprovalCoordinator;
+use Padosoft\LaravelFlow\Executor\GraphEvents;
 use Padosoft\LaravelFlow\Executor\GraphRunner;
 use Padosoft\LaravelFlow\Executor\GraphSaga;
 use Padosoft\LaravelFlow\Executor\InputRouter;
@@ -323,6 +324,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
                 $app->make(GraphProgressBroadcaster::class),
                 max(0, (int) $app->make(ConfigRepository::class)->get('laravel-flow.executor.max_inline_delay_seconds', 5)),
                 (bool) $app->make(ConfigRepository::class)->get('laravel-flow.executor.preemptive_timeout', true),
+                new GraphEvents($app),
             );
         });
         $this->app->bind(GraphSaga::class, function (Container $app): GraphSaga {
@@ -367,6 +369,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
                 $app->make(GraphSaga::class),
                 $this->graphCompensationStrategy($app),
                 $app->make(GraphProgressBroadcaster::class),
+                new GraphEvents($app),
             );
         });
         $this->app->bind(ChildFlowRunner::class, fn (Container $app): ChildFlowRunner => new ChildFlowRunner(
@@ -417,6 +420,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
                 $app->make(GraphSaga::class),
                 $this->graphCompensationStrategy($app),
                 $app->make(GraphProgressBroadcaster::class),
+                new GraphEvents($app),
             );
         });
         $this->app->bind(TimerResumer::class, function (Container $app): TimerResumer {

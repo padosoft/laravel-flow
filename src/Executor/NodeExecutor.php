@@ -65,6 +65,7 @@ final class NodeExecutor
         // without pcntl, or on the synchronous runner, the timeout is checked
         // cooperatively when the attempt returns.
         private readonly bool $preemptiveTimeouts = true,
+        private readonly ?GraphEvents $events = null,
     ) {}
 
     /**
@@ -120,7 +121,7 @@ final class NodeExecutor
                 'duration_ms' => $this->durationMs($startedAt, $finishedAt),
             ]);
 
-            return new NodeExecution($node->id, NodeState::Failed, [], $e);
+            return $this->finished($runId, $node, $scope, new NodeExecution($node->id, NodeState::Failed, [], $e, errorMessage: $this->redactedOrNull($e->getMessage())), 0, $this->durationMs($startedAt, $finishedAt));
         }
 
         $routed = $this->router->route($resolved->definition, $node, $connectionsIntoNode, $upstreamOutputs);
@@ -136,7 +137,7 @@ final class NodeExecutor
                 'duration_ms' => 0,
             ]);
 
-            return new NodeExecution($node->id, NodeState::InvalidInput, [], $routed->violation);
+            return $this->finished($runId, $node, $scope, new NodeExecution($node->id, NodeState::InvalidInput, [], $routed->violation, errorMessage: $this->redactedOrNull($routed->violation?->getMessage())), 0, 0);
         }
 
         $definition = $resolved->definition;
@@ -191,7 +192,7 @@ final class NodeExecutor
                     'duration_ms' => $this->durationMs($startedAt, $finishedAt),
                 ]);
 
-                return new NodeExecution($node->id, NodeState::Succeeded, $hit->outputs, null);
+                return $this->finished($runId, $node, $scope, new NodeExecution($node->id, NodeState::Succeeded, $hit->outputs, null), 0, $this->durationMs($startedAt, $finishedAt));
             }
         }
 
@@ -407,7 +408,48 @@ final class NodeExecutor
             }
         }
 
-        return new NodeExecution($node->id, $state, $result->success ? $result->outputs : [], $result->error, $issuedApprovalToken, $activePorts, $resumeAt);
+        return $this->finished(
+            $runId,
+            $node,
+            $scope,
+            new NodeExecution($node->id, $state, $result->success ? $result->outputs : [], $result->error, $issuedApprovalToken, $activePorts, $resumeAt, $this->redactedOrNull($result->error?->getMessage())),
+            $attempts,
+            $this->durationMs($startedAt, $finishedAt),
+        );
+    }
+
+    /**
+     * The redacted message for events, or null when no redactor is wired
+     * (persistence disabled) — an unredacted message never leaves the executor.
+     */
+    private function redactedOrNull(?string $message): ?string
+    {
+        if ($message === null || $this->errorMessageRedactor === null || $this->payloadRedactor === null) {
+            return null;
+        }
+
+        return $this->errorMessageRedactor->redact($message, $this->payloadRedactor);
+    }
+
+    /**
+     * Announce a terminal node transition AFTER its row was written (each
+     * caller persists first), then hand the execution back.
+     */
+    private function finished(string $runId, GraphNode $node, ?RunScope $scope, NodeExecution $execution, int $attempts, ?int $durationMs): NodeExecution
+    {
+        $this->events?->nodeFinished(
+            $runId,
+            $node->id,
+            $node->type,
+            $scope->metadata ?? [],
+            $execution->state,
+            $attempts,
+            $durationMs,
+            $execution->error,
+            $execution->errorMessage,
+        );
+
+        return $execution;
     }
 
     /**

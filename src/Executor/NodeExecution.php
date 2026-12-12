@@ -46,5 +46,6 @@ final readonly class NodeExecution
          * stays paused: the time it is due to resume. Null otherwise.
          */
         public ?DateTimeImmutable $resumeAt = null,
+        public ?string $errorMessage = null,
     ) {}
 }

@@ -38,6 +38,7 @@ final class GraphRunner
         private readonly ?GraphSaga $saga = null,
         private readonly string $compensationStrategy = GraphSaga::STRATEGY_REVERSE_ORDER,
         private readonly ?GraphProgressBroadcaster $progressBroadcaster = null,
+        private readonly ?GraphEvents $events = null,
     ) {}
 
     /**
@@ -71,6 +72,9 @@ final class GraphRunner
         $scope = new RunScope($input, $executionContext, $options->metadata, $runId, $options->maxFanOut);
         $executedNodes = 0;
         $limitHit = false;
+        /** @var array<string, string|null> $eventErrors redacted per-node error messages */
+        $eventErrors = [];
+        $this->events?->runStarted($runId, $definitionName, $pin?->version, $options->metadata, $dryRun);
 
         /** @var array<string, NodeState> $states */
         $states = [];
@@ -121,6 +125,7 @@ final class GraphRunner
                     $limit = new FlowLimitExceededException(FlowLimitExceededException::MAX_STEPS, $options->maxSteps);
                     $states[$id] = NodeState::Failed;
                     $errors[$id] = $limit->getMessage();
+                    $eventErrors[$id] = $limit->getMessage();
                     $limitHit = true;
                     $this->persistLimitRefused($store, $runId, $node->type, $id, $sequenceOf[$id] ?? null, $limit);
                     $progressed = true;
@@ -156,6 +161,7 @@ final class GraphRunner
 
                 if ($execution->error !== null) {
                     $errors[$id] = $execution->error->getMessage();
+                    $eventErrors[$id] = $execution->errorMessage;
                 }
 
                 if ($execution->issuedApprovalToken !== null) {
@@ -177,6 +183,22 @@ final class GraphRunner
         // duration_ms measure EXECUTION only (not rollback time), and a fatal
         // inside a user compensator can no longer strand the run row `running`.
         $this->persistRunFinished($store, $runId, $runState, $states, $outputs, $startedAt);
+
+        if ($this->events !== null) {
+            $failedNodeId = null;
+
+            foreach ($graph->topologicalOrder() as $id) {
+                $state = $states[$id] ?? null;
+
+                if ($state !== null && $state !== NodeState::Blocked && $state->isFailure()) {
+                    $failedNodeId = $id;
+
+                    break;
+                }
+            }
+
+            $this->events->runFinished($runId, $definitionName, $pin?->version, $options->metadata, $dryRun, $runState, $failedNodeId, $failedNodeId !== null ? ($eventErrors[$failedNodeId] ?? null) : null);
+        }
 
         // Aggregate progress snapshot broadcasts AFTER the persist above — same
         // "durable before observable" ordering as the queued coordinator (which

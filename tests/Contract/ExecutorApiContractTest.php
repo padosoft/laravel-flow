@@ -165,9 +165,11 @@ final class ExecutorApiContractTest extends TestCase
         $ctor = (new ReflectionClass(NodeExecutor::class))->getConstructor();
         $params = $ctor?->getParameters() ?? [];
         $names = array_map(static fn (\ReflectionParameter $p): string => $p->getName(), $params);
-        $this->assertSame(['maxInlineDelaySeconds', 'preemptiveTimeouts'], array_slice($names, -2));
-        $this->assertTrue($params[count($params) - 2]->isDefaultValueAvailable());
-        $this->assertTrue($params[count($params) - 1]->isDefaultValueAvailable());
+        $this->assertSame(['maxInlineDelaySeconds', 'preemptiveTimeouts', 'events'], array_slice($names, -3));
+
+        foreach (array_slice($params, -3) as $param) {
+            $this->assertTrue($param->isDefaultValueAvailable(), $param->getName());
+        }
     }
 
     public function test_broadcasting_payload_shape_is_pinned(): void

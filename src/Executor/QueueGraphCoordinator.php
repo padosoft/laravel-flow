@@ -57,6 +57,7 @@ final class QueueGraphCoordinator
         private readonly ?GraphSaga $saga = null,
         private readonly string $compensationStrategy = GraphSaga::STRATEGY_REVERSE_ORDER,
         private readonly ?GraphProgressBroadcaster $progressBroadcaster = null,
+        private readonly ?GraphEvents $events = null,
     ) {}
 
     /**
@@ -130,6 +131,8 @@ final class QueueGraphCoordinator
                 ]);
             }
         });
+
+        $this->events?->runStarted($runId, $definitionName, $pin?->version, $options->metadata, false);
 
         return $runId;
     }
@@ -320,6 +323,12 @@ final class QueueGraphCoordinator
             }
         }
 
+        // Emitted once: only the pass that finalized the run (under the row
+        // lock, idempotent) announces it, after the commit.
+        if ($finalized) {
+            $this->emitRunFinished($runId, $graph);
+        }
+
         // Graph saga runs OUTSIDE the row lock (compensators are user code that
         // must never hold a `flow_runs` lock), only on the pass that CLAIMED
         // compensation above. Running it BEFORE resumeParentIfChild makes a
@@ -473,6 +482,53 @@ final class QueueGraphCoordinator
      * finalized it; false on the idempotent no-op (already terminal) so a
      * duplicate coordinator does not re-drive the parent join.
      */
+    private function emitRunFinished(string $runId, GraphDefinition $graph): void
+    {
+        if ($this->events === null) {
+            return;
+        }
+
+        $run = $this->store->runs()->find($runId);
+        $state = $run !== null ? RunState::tryFrom((string) $run->status) : null;
+
+        if ($run === null || $state === null) {
+            return;
+        }
+
+        /** @var array<string, array{state: NodeState, error: string|null}> $rows */
+        $rows = [];
+
+        foreach ($this->store->runNodes()->forRun($runId) as $row) {
+            $rows[(string) $row->node_id] = [
+                'state' => NodeState::from((string) $row->status),
+                'error' => is_string($row->error_message) ? $row->error_message : null,
+            ];
+        }
+
+        $failedNodeId = null;
+
+        foreach ($graph->topologicalOrder() as $id) {
+            $node = $rows[$id] ?? null;
+
+            if ($node !== null && $node['state'] !== NodeState::Blocked && $node['state']->isFailure()) {
+                $failedNodeId = $id;
+
+                break;
+            }
+        }
+
+        $this->events->runFinished(
+            $runId,
+            (string) $run->definition_name,
+            $run->definition_version,
+            is_array($run->metadata) ? $run->metadata : [],
+            false,
+            $state,
+            $failedNodeId,
+            $failedNodeId !== null ? $rows[$failedNodeId]['error'] : null,
+        );
+    }
+
     /**
      * @return array{max_steps: int|null, max_fan_out: int|null}
      */

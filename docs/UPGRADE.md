@@ -25,6 +25,33 @@ If you currently depend on internal classes, switch to the matching public contr
 
 ---
 
+## v2.x → v3.0
+
+### Requirements
+
+- PHP **8.5** (`"php": "^8.5"`), Laravel 13, `minimum-stability: stable`.
+- Publish and run the new migrations: `php artisan vendor:publish --tag=laravel-flow-migrations && php artisan migrate`. They add `flow_runs.metadata`, `execution_context`, `limits`, `queue`, `root_run_id`; `flow_approvals.approvers`; and the `flow_run_daily_stats` table.
+- Re-publish (or merge by hand) `config/laravel-flow.php`. New keys: `context_resolver`, `limits.max_steps` / `limits.max_fan_out` (env `LARAVEL_FLOW_MAX_STEPS` / `LARAVEL_FLOW_MAX_FAN_OUT`), `approval.approver_resolver`, `conditions.field_resolver`, `executor.preemptive_timeout` (env `LARAVEL_FLOW_EXECUTOR_PREEMPTIVE_TIMEOUT`). Every default keeps the 2.x behaviour.
+
+### Breaking changes to check
+
+- **`NodeState::TimedOut`** (`'timed_out'`): add it to every exhaustive `match` on `NodeState`. It is terminal and counts as a failure (`NodeState::isFailure()`): dependants are blocked and the run rolls up `failed`.
+- **`Contracts\DefinitionRepository::findById(int $id): StoredDefinition`**: a custom definition repository must implement it (throw `DefinitionNotFoundException` when the row does not exist).
+- **Job `handle()` signatures**: `CoordinatorJob`, `NodeJob` and `ResumeTimerJob` now receive `(ExecutionContextResolver $context, Container $container)`. Code that called `$job->handle(...)` directly must go through the container: `app()->call([$job, 'handle'])`.
+- **`NodeContext`** gained trailing defaulted constructor parameters (`runInput`, `executionContext`, `metadata`, `idempotencyKey`, `maxFanOut`): positional construction of the first six parameters is unchanged.
+- **`NodeTimeoutException`** is `final`, constructed with `int $seconds` and exposes `$seconds`.
+- **`flow:prune`** now deletes old `partially_succeeded` and `dead_letter` runs too (2.x kept them forever) and keeps their counts in `flow_run_daily_stats`.
+- **Executor internals** (`NodeExecutor`, `GraphRunner::run()`, `QueueGraphCoordinator::start()`, `NodeExecution`, `CoordinatorDecision`) gained trailing defaulted parameters; positional calls keep working.
+
+### New extension points (opt-in)
+
+- `Contracts\ExecutionContextResolver` — capture the host context (e.g. the tenant) at dispatch and restore it in every job, before any query. Bind your class in `laravel-flow.context_resolver`.
+- `Contracts\ApproverResolver` — who may decide a `flow.approval` gate; `laravel-flow.approval.approver_resolver`. A custom approval repository can implement `Contracts\ApproverAwareApprovalRepository` to store the approvers.
+- `Contracts\ConditionFieldResolver` — how `flow.conditions` reads a field; `laravel-flow.conditions.field_resolver`.
+- `Node\DeclaresQueue` and `Node\DeclaresTimeout` on a node handler.
+
+---
+
 ## v2.5 → v2.6
 
 ### Additive `@api` (non-breaking)

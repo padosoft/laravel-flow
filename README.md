@@ -131,7 +131,7 @@ When `audit_trail_enabled` is enabled, normal-case step and compensation transit
 - **Parallel compensation strategy** — `compensation_strategy=parallel` batches completed compensators through Laravel Concurrency when compensators are safe to run without reverse-order dependencies.
 - **Testbench-friendly** — TestCase + stubs ready to copy.
 - **🚀 AI vibe-coding pack included** — `.claude/` directory with skills, rules, agents, commands, and the Padosoft Copilot review loop pre-wired.
-- **PHP 8.3 / 8.4 / 8.5 × Laravel 13** matrix on every CI run.
+- **PHP 8.5 × Laravel 13** on every CI run (3.0), PHPStan level 8 with no baseline.
 
 ---
 
@@ -230,7 +230,7 @@ php artisan flow:replay 00000000-0000-4000-8000-000000000001
 `flow:replay` reads the original persisted input and current registered definition, then creates a fresh persisted run with `replayed_from_run_id` pointing at the original. It does not mutate the original run and refuses to replay pending/running rows. If the stored step names/handlers differ from the current definition, the command warns and still uses the current definition. Redacted persisted input stays redacted during replay.
 
 > **Requirements**
-> - PHP 8.3+
+> - PHP 8.5+ (3.0; 2.x supports PHP 8.3+)
 > - Laravel 13.x
 
 ---
@@ -439,6 +439,77 @@ php artisan flow:import descrivi-immagine.json --format=flow2 --name=describe-im
 ```
 
 Errors (missing file, invalid JSON, graph violations, signature mismatches) are reported as aggregated human-readable messages with a non-zero exit code. Full authoring documentation for the v2 graph surface lands with the Flow Studio release.
+
+### Running user-built automations (3.0)
+
+A host application that lets its users build automations stores each one as a versioned graph definition and runs it by id:
+
+```php
+use Padosoft\LaravelFlow\Facades\Flow;
+use Padosoft\LaravelFlow\FlowExecutionOptions;
+
+// Name or row id; version null = latest published. The run is pinned to that version.
+$runId = Flow::dispatchDefinition('remind-missing-clock-out', null, ['person_id' => 42], FlowExecutionOptions::make(
+    metadata: ['automation_id' => 7],   // stored on the run, carried by every event
+    maxSteps: 200,                        // per-run budget (config limits.* for defaults)
+    maxFanOut: 500,
+    queue: 'automations',
+));
+
+$result = Flow::runDefinition('remind-missing-clock-out', 3, $input);   // synchronous
+$preview = Flow::dryRunDefinition('remind-missing-clock-out', null, $input);
+
+// A finished run can be retried: succeeded nodes are copied, never executed again.
+$retryId = Flow::retryRun($runId);                        // everything that did not succeed
+$retryId = Flow::retryRun($runId, 'send-mail', $actor);   // from a node, with its descendants
+$retryId = Flow::rerunNode($runId, 'send-mail', $actor);  // that node only
+```
+
+Every node receives `NodeContext::$idempotencyKey` = sha256(root run id | node id), the same in the original run and in every retry: use it as the idempotency key of an external call so a retry never repeats an action that already happened.
+
+**Tenant / host context.** Bind a resolver that captures the context at dispatch and restores it in every job before any query:
+
+```php
+use Closure;
+use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
+
+final class TenantContextResolver implements ExecutionContextResolver
+{
+    public function capture(): array
+    {
+        return ['tenant' => app(CurrentTenant::class)->id()];   // your app's own tenant lookup
+    }
+
+    public function restore(array $context, Closure $callback): mixed
+    {
+        // switch to the tenant (connection, cache prefix...), run, switch back
+        return app(CurrentTenant::class)->runAs($context['tenant'] ?? null, $callback);
+    }
+}
+// config/laravel-flow.php: 'context_resolver' => TenantContextResolver::class,
+```
+
+**Nodes** can implement `Node\DeclaresQueue::queue(): ?string` (e.g. AI nodes on their own queue) and `Node\DeclaresTimeout::timeoutSeconds(): int` (a queued attempt is interrupted with `SIGALRM` and ends `timed_out`).
+
+**Conditions.** The built-in `flow.conditions` node routes its data to `true` or `false` from a nested AND/OR group (depth 3):
+
+```json
+{"group": {"op": "and", "items": [
+  {"field": "hours", "operator": "gt", "value": 8},
+  {"op": "or", "items": [
+    {"field": "person.department", "operator": "in", "value": ["warehouse", "shop"]},
+    {"field": "contract.ends_at", "operator": "within_days", "value": 30}
+  ]}
+]}}
+```
+
+Fields are dotted paths into the data by default; bind `Contracts\ConditionFieldResolver` (`conditions.field_resolver`) to read them from elsewhere. `Conditions\ConditionEvaluator::evaluate($group, $valueOf)` is the same evaluator as a pure static class.
+
+**Approvers.** Bind `Contracts\ApproverResolver` (`approval.approver_resolver`): `approversFor()` is stored on the approval and announced by `Events\ApprovalRequested`; `canApprove($actor, ...)` is checked by `resume`/`reject` before the token is consumed (`ApproverNotAllowedException` otherwise).
+
+**Events** for the host: `RunStarted`, `RunSucceeded`, `RunFailed`, `NodeSucceeded`, `NodeFailed`, `NodeTimedOut`, `ApprovalRequested`, `ApprovalExpired` — with the run metadata, once per transition, also on the queued executor.
+
+**Statistics.** `flow:prune` keeps daily counts per definition in `flow_run_daily_stats` before deleting old runs.
 
 ---
 

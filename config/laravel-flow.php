@@ -1,6 +1,7 @@
 <?php
 
 declare(strict_types=1);
+use Padosoft\LaravelFlow\Context\NullContextResolver;
 
 $queueLockSeconds = env('LARAVEL_FLOW_QUEUE_LOCK_SECONDS', 3600);
 $queueLockRetrySeconds = env('LARAVEL_FLOW_QUEUE_LOCK_RETRY_SECONDS', 30);
@@ -25,6 +26,18 @@ return [
     |
     */
     'default_storage' => env('LARAVEL_FLOW_STORAGE', null),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Execution context (tenant)
+    |--------------------------------------------------------------------------
+    |
+    | Class implementing Contracts\ExecutionContextResolver. capture() runs when
+    | a run starts; restore() wraps every queued job, timer and retry so a
+    | multi-tenant host switches to the right tenant BEFORE any query.
+    |
+    */
+    'context_resolver' => NullContextResolver::class,
 
     'persistence' => [
         'enabled' => env('LARAVEL_FLOW_PERSISTENCE_ENABLED', false),

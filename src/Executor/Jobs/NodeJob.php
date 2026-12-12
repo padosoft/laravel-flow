@@ -10,13 +10,16 @@ use Illuminate\Contracts\Bus\Dispatcher as BusDispatcher;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
+use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Queue\ShouldQueueAfterCommit;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\Log;
+use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Executor\NodeExecutor;
 use Padosoft\LaravelFlow\Executor\NodeRouting;
+use Padosoft\LaravelFlow\Executor\RunScope;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Graph\GraphDefinition;
 use Padosoft\LaravelFlow\Graph\GraphNode;
@@ -49,6 +52,8 @@ final class NodeJob implements ShouldQueueAfterCommit
 
     /**
      * @param  array<string, mixed>  $input
+     * @param  array<string, mixed>  $executionContext  host context captured when the run started; restored before any query
+     * @param  array<string, mixed>  $metadata
      */
     public function __construct(
         public string $runId,
@@ -60,13 +65,30 @@ final class NodeJob implements ShouldQueueAfterCommit
         public ?string $lockStore = null,
         public int $lockSeconds = 3600,
         public int $lockRetrySeconds = 30,
+        public array $executionContext = [],
+        public array $metadata = [],
     ) {
         if ($queue !== null) {
             $this->onQueue($queue);
         }
     }
 
-    public function handle(
+    public function handle(ExecutionContextResolver $context, Container $container): void
+    {
+        // Restore the host context (tenant) BEFORE resolving the store or
+        // reading the node row: both live in the context's database.
+        $context->restore($this->executionContext, function () use ($container): void {
+            $this->process(
+                $container->make(NodeExecutor::class),
+                $container->make(FlowStore::class),
+                $container->make(CacheFactory::class),
+                $container->make(ConfigRepository::class),
+                $container->make(BusDispatcher::class),
+            );
+        });
+    }
+
+    private function process(
         NodeExecutor $executor,
         FlowStore $store,
         CacheFactory $cache,
@@ -129,6 +151,7 @@ final class NodeJob implements ShouldQueueAfterCommit
                 $sequenceOf[$this->nodeId] ?? 0,
                 $store,
                 true,
+                new RunScope($this->input, $this->executionContext, $this->metadata, $this->runId),
             );
 
             // A node that paused on a timer (NodeResult::pausedUntil()) has its
@@ -166,7 +189,7 @@ final class NodeJob implements ShouldQueueAfterCommit
         $cap = max(1, (int) $config->get('laravel-flow.executor.timer_max_job_delay_seconds', 900));
 
         try {
-            $bus->dispatch((new ResumeTimerJob($this->runId, $this->nodeId, $this->queue))->delay(min($remaining, $cap)));
+            $bus->dispatch((new ResumeTimerJob($this->runId, $this->nodeId, $this->queue, $this->executionContext))->delay(min($remaining, $cap)));
         } catch (Throwable $e) {
             // Exception CLASS and code only — a queue/DB exception message can
             // embed the payload.
@@ -234,6 +257,8 @@ final class NodeJob implements ShouldQueueAfterCommit
             lockStore: $this->lockStore,
             lockSeconds: $this->lockSeconds,
             lockRetrySeconds: $this->lockRetrySeconds,
+            executionContext: $this->executionContext,
+            metadata: $this->metadata,
         ));
     }
 

@@ -14,6 +14,7 @@ use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Database\ConnectionResolverInterface;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\ServiceProvider;
+use InvalidArgumentException;
 use Padosoft\LaravelFlow\Broadcasting\GraphProgressBroadcaster;
 use Padosoft\LaravelFlow\Console\ApproveFlowCommand;
 use Padosoft\LaravelFlow\Console\DeliverWebhookOutboxCommand;
@@ -26,9 +27,11 @@ use Padosoft\LaravelFlow\Console\RejectFlowCommand;
 use Padosoft\LaravelFlow\Console\ReplayFlowRunCommand;
 use Padosoft\LaravelFlow\Console\ResumeDueTimersCommand;
 use Padosoft\LaravelFlow\Console\TaintCommand;
+use Padosoft\LaravelFlow\Context\NullContextResolver;
 use Padosoft\LaravelFlow\Contracts\ApprovalRepository;
 use Padosoft\LaravelFlow\Contracts\AuditRepository;
 use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
+use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\NodeCacheRepository;
 use Padosoft\LaravelFlow\Contracts\NodeChildRepository;
@@ -330,6 +333,25 @@ final class LaravelFlowServiceProvider extends ServiceProvider
                 $app,
                 $this->compensationConcurrencyDriver($app, $config),
             );
+        });
+        $this->app->bind(ExecutionContextResolver::class, function (Container $app): ExecutionContextResolver {
+            $class = $app->make(ConfigRepository::class)->get('laravel-flow.context_resolver');
+
+            if (! is_string($class) || $class === '') {
+                $class = NullContextResolver::class;
+            }
+
+            $resolver = $app->make($class);
+
+            if (! $resolver instanceof ExecutionContextResolver) {
+                throw new InvalidArgumentException(sprintf(
+                    'laravel-flow.context_resolver [%s] must implement %s.',
+                    $class,
+                    ExecutionContextResolver::class,
+                ));
+            }
+
+            return $resolver;
         });
         $this->app->bind(GraphRunner::class, function (Container $app): GraphRunner {
             /** @var array<string, mixed> $persistence */

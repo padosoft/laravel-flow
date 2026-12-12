@@ -41,6 +41,7 @@ final class GraphRunner
 
     /**
      * @param  array<string, mixed>  $input
+     * @param  array<string, mixed>  $executionContext  host context captured at start (see ExecutionContextResolver)
      */
     public function run(
         GraphDefinition $graph,
@@ -48,6 +49,7 @@ final class GraphRunner
         ?FlowExecutionOptions $options = null,
         bool $dryRun = false,
         string $definitionName = 'graph',
+        array $executionContext = [],
     ): GraphRunResult {
         $options ??= new FlowExecutionOptions;
         $store = $dryRun ? null : $this->store;
@@ -63,7 +65,8 @@ final class GraphRunner
         // port (the router only reads config for ports the node actually has).
         $hasIncoming = NodeRouting::nodesWithIncoming($graph);
 
-        $this->persistRunStarted($store, $graph, $runId, $definitionName, $input, $dryRun, $nodesTotal, $startedAt, $options);
+        $this->persistRunStarted($store, $graph, $runId, $definitionName, $input, $dryRun, $nodesTotal, $startedAt, $options, $executionContext);
+        $scope = new RunScope($input, $executionContext, $options->metadata, $runId);
 
         /** @var array<string, NodeState> $states */
         $states = [];
@@ -119,6 +122,8 @@ final class GraphRunner
                     $dryRun,
                     $sequenceOf[$id] ?? 0,
                     $store,
+                    false,
+                    $scope,
                 );
 
                 $states[$id] = $execution->state;
@@ -201,6 +206,7 @@ final class GraphRunner
 
     /**
      * @param  array<string, mixed>  $input
+     * @param  array<string, mixed>  $executionContext
      */
     private function persistRunStarted(
         ?FlowStore $store,
@@ -212,6 +218,7 @@ final class GraphRunner
         int $nodesTotal,
         DateTimeImmutable $startedAt,
         FlowExecutionOptions $options,
+        array $executionContext,
     ): void {
         if ($store === null) {
             return;
@@ -233,6 +240,7 @@ final class GraphRunner
             'limits' => $options->limits(),
             'queue' => $options->queue,
             'root_run_id' => $runId,
+            'execution_context' => $executionContext === [] ? null : $executionContext,
         ];
 
         // Store the canonical graph (unredacted structure) on EVERY graph run,

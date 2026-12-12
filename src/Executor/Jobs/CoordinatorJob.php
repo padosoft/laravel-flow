@@ -6,8 +6,10 @@ namespace Padosoft\LaravelFlow\Executor\Jobs;
 
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Bus\Dispatcher as BusDispatcher;
+use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Queue\ShouldQueueAfterCommit;
 use Illuminate\Queue\InteractsWithQueue;
+use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
 use Padosoft\LaravelFlow\Executor\QueueGraphCoordinator;
 use Padosoft\LaravelFlow\Graph\GraphDefinition;
 use Throwable;
@@ -30,6 +32,8 @@ final class CoordinatorJob implements ShouldQueueAfterCommit
 
     /**
      * @param  array<string, mixed>  $input
+     * @param  array<string, mixed>  $executionContext  host context captured when the run started; restored before any query
+     * @param  array<string, mixed>  $metadata  run metadata, handed on to node jobs
      */
     public function __construct(
         public string $runId,
@@ -40,13 +44,24 @@ final class CoordinatorJob implements ShouldQueueAfterCommit
         public ?string $lockStore = null,
         public int $lockSeconds = 3600,
         public int $lockRetrySeconds = 30,
+        public array $executionContext = [],
+        public array $metadata = [],
     ) {
         if ($queue !== null) {
             $this->onQueue($queue);
         }
     }
 
-    public function handle(QueueGraphCoordinator $coordinator, BusDispatcher $bus): void
+    public function handle(ExecutionContextResolver $context, Container $container): void
+    {
+        // Restore the host context (tenant) BEFORE resolving anything that may
+        // touch the database: the run row lives in the context's database.
+        $context->restore($this->executionContext, function () use ($container): void {
+            $this->advance($container->make(QueueGraphCoordinator::class), $container->make(BusDispatcher::class));
+        });
+    }
+
+    private function advance(QueueGraphCoordinator $coordinator, BusDispatcher $bus): void
     {
         $decision = $coordinator->advance($this->runId, $this->graph);
         $dispatched = 0;
@@ -63,6 +78,8 @@ final class CoordinatorJob implements ShouldQueueAfterCommit
                     lockStore: $this->lockStore,
                     lockSeconds: $this->lockSeconds,
                     lockRetrySeconds: $this->lockRetrySeconds,
+                    executionContext: $this->executionContext,
+                    metadata: $this->metadata,
                 ));
                 $dispatched++;
             }

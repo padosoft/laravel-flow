@@ -94,6 +94,7 @@ final class NodeExecutor
         int $sequence,
         ?FlowStore $store,
         bool $queued = false,
+        ?RunScope $scope = null,
     ): NodeExecution {
         $startedAt = ($this->clock)();
 
@@ -188,7 +189,17 @@ final class NodeExecutor
             }
         }
 
-        $context = new NodeContext($runId, $definitionName, $node->id, $routed->inputs, $dryRun, $queued);
+        $context = new NodeContext(
+            $runId,
+            $definitionName,
+            $node->id,
+            $routed->inputs,
+            $dryRun,
+            $queued,
+            $scope->runInput ?? [],
+            $scope->executionContext ?? [],
+            $scope->metadata ?? [],
+        );
         // A node with no #[Retry] falls back to the executor-wide default
         // (laravel-flow.executor.default_tries/default_backoff_seconds/
         // node_timeout_seconds), not a hard-coded single-attempt/no-timeout

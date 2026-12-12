@@ -75,7 +75,12 @@ final class ResumeDueTimersCommand extends Command
         $queue = is_string($queue) && $queue !== '' ? $queue : null;
 
         foreach ($due as $timer) {
-            $job = new ResumeTimerJob($timer['run_id'], $timer['node_id'], $queue);
+            // The sweeper runs outside any host context: each job carries the
+            // context captured when its run started, restored before it queries.
+            $run = $store->runs()->find($timer['run_id']);
+            $executionContext = is_array($run?->execution_context) ? $run->execution_context : [];
+            $runQueue = $run?->queue;
+            $job = new ResumeTimerJob($timer['run_id'], $timer['node_id'], is_string($runQueue) && $runQueue !== '' ? $runQueue : $queue, $executionContext);
 
             if ((bool) $this->option('sync')) {
                 $bus->dispatchSync($job);

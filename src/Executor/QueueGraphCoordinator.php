@@ -64,19 +64,21 @@ final class QueueGraphCoordinator
      * starts advancing (after commit) always sees a complete pending graph.
      *
      * @param  array<string, mixed>  $input
+     * @param  array<string, mixed>  $executionContext
      */
     public function start(
         GraphDefinition $graph,
         array $input,
         ?FlowExecutionOptions $options,
         string $definitionName,
+        array $executionContext = [],
     ): string {
         $options ??= new FlowExecutionOptions;
         $runId = $this->generateId();
         $startedAt = ($this->clock)();
         $sequenceOf = array_flip($graph->topologicalOrder());
 
-        $this->connection()->transaction(function () use ($graph, $runId, $definitionName, $input, $options, $startedAt, $sequenceOf): void {
+        $this->connection()->transaction(function () use ($graph, $runId, $definitionName, $input, $options, $startedAt, $sequenceOf, $executionContext): void {
             $attributes = [
                 'id' => $runId,
                 'definition_name' => $definitionName,
@@ -97,6 +99,7 @@ final class QueueGraphCoordinator
                 'limits' => $options->limits(),
                 'queue' => $options->queue,
                 'root_run_id' => $runId,
+                'execution_context' => $executionContext === [] ? null : $executionContext,
             ];
 
             if ($options->replayedFromRunId !== null) {
@@ -408,10 +411,12 @@ final class QueueGraphCoordinator
             graph: (new GraphSerializer)->fromArray($parent->graph),
             definitionName: (string) $parent->definition_name,
             input: is_array($parent->input) ? $parent->input : [],
-            queue: $this->queue,
+            queue: $parent->queue ?? $this->queue,
             lockStore: $this->lockStore,
             lockSeconds: $this->lockSeconds,
             lockRetrySeconds: $this->lockRetrySeconds,
+            executionContext: is_array($parent->execution_context) ? $parent->execution_context : [],
+            metadata: is_array($parent->metadata) ? $parent->metadata : [],
         ));
     }
 

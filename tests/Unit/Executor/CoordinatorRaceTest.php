@@ -207,8 +207,11 @@ final class CoordinatorRaceTest extends PersistenceTestCase
 
         $job = new CoordinatorJob(runId: $runId, graph: $graph, definitionName: 'graph', input: []);
 
+        $this->app->instance(QueueGraphCoordinator::class, $coordinator);
+        $this->app->instance(BusDispatcher::class, $bus);
+
         try {
-            $job->handle($coordinator, $bus);
+            $this->app->call([$job, 'handle']);
             $this->fail('expected the dispatch failure to propagate');
         } catch (\RuntimeException $e) {
             $this->assertSame('queue down', $e->getMessage());

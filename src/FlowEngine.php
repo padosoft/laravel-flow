@@ -20,6 +20,7 @@ use JsonException;
 use Padosoft\LaravelFlow\Contracts\ApprovalRepository;
 use Padosoft\LaravelFlow\Contracts\ConditionalRunRepository;
 use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
+use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Contracts\RedactorAwareFlowStore;
@@ -278,7 +279,7 @@ class FlowEngine
      */
     public function runGraph(GraphDefinition $graph, array $input, ?FlowExecutionOptions $options = null, string $definitionName = 'graph'): GraphRunResult
     {
-        return $this->graphRunner()->run($graph, $input, $options, false, $definitionName);
+        return $this->graphRunner()->run($graph, $input, $options, false, $definitionName, $this->contextResolver()->capture());
     }
 
     /**
@@ -288,7 +289,15 @@ class FlowEngine
      */
     public function dryRunGraph(GraphDefinition $graph, array $input, ?FlowExecutionOptions $options = null, string $definitionName = 'graph'): GraphRunResult
     {
-        return $this->graphRunner()->run($graph, $input, $options, true, $definitionName);
+        return $this->graphRunner()->run($graph, $input, $options, true, $definitionName, $this->contextResolver()->capture());
+    }
+
+    private function contextResolver(): ExecutionContextResolver
+    {
+        /** @var ExecutionContextResolver $resolver */
+        $resolver = $this->container->make(ExecutionContextResolver::class);
+
+        return $resolver;
     }
 
     private function graphRunner(): GraphRunner
@@ -313,9 +322,12 @@ class FlowEngine
             throw new FlowExecutionException('Queued graph execution requires persistence to be enabled.');
         }
 
+        $options ??= new FlowExecutionOptions;
+        $executionContext = $this->contextResolver()->capture();
+
         /** @var QueueGraphCoordinator $coordinator */
         $coordinator = $this->container->make(QueueGraphCoordinator::class);
-        $runId = $coordinator->start($graph, $input, $options, $definitionName);
+        $runId = $coordinator->start($graph, $input, $options, $definitionName, $executionContext);
 
         /** @var BusDispatcher $bus */
         $bus = $this->container->make(BusDispatcher::class);
@@ -324,10 +336,12 @@ class FlowEngine
             graph: $graph,
             definitionName: $definitionName,
             input: $input,
-            queue: $this->executorQueue(),
+            queue: $options->queue ?? $this->executorQueue(),
             lockStore: $this->executorLockStore(),
             lockSeconds: $this->executorLockSeconds(),
             lockRetrySeconds: $this->executorLockRetrySeconds(),
+            executionContext: $executionContext,
+            metadata: $options->metadata,
         ));
 
         return $runId;

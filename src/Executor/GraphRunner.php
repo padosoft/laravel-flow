@@ -229,6 +229,10 @@ final class GraphRunner
             'started_at' => $startedAt,
             'status' => RunState::Running->value,
             'subject' => $options->subject,
+            'metadata' => $options->metadata === [] ? null : $options->metadata,
+            'limits' => $options->limits(),
+            'queue' => $options->queue,
+            'root_run_id' => $runId,
         ];
 
         // Store the canonical graph (unredacted structure) on EVERY graph run,

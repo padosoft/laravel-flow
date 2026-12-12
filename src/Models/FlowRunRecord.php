@@ -33,6 +33,11 @@ use Padosoft\LaravelFlow\FlowRun;
  * @property int|null $duration_ms
  * @property \DateTimeInterface|null $started_at
  * @property \DateTimeInterface|null $finished_at
+ * @property array<string, mixed>|null $metadata
+ * @property array<string, mixed>|null $execution_context
+ * @property array{max_steps: int|null, max_fan_out: int|null}|null $limits
+ * @property string|null $queue
+ * @property string|null $root_run_id
  *
  * @internal
  */
@@ -59,9 +64,12 @@ final class FlowRunRecord extends Model
         'definition_version' => 'integer',
         'duration_ms' => 'integer',
         'dry_run' => 'boolean',
+        'execution_context' => 'array',
         'finished_at' => 'immutable_datetime',
         'graph' => 'array',
         'input' => 'array',
+        'limits' => 'array',
+        'metadata' => 'array',
         'nodes_completed' => 'integer',
         'nodes_failed' => 'integer',
         'nodes_total' => 'integer',

@@ -93,6 +93,10 @@ final class QueueGraphCoordinator
                 'nodes_total' => count($graph->nodeIds()),
                 'started_at' => $startedAt,
                 'status' => RunState::Running->value,
+                'metadata' => $options->metadata === [] ? null : $options->metadata,
+                'limits' => $options->limits(),
+                'queue' => $options->queue,
+                'root_run_id' => $runId,
             ];
 
             if ($options->replayedFromRunId !== null) {

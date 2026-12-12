@@ -83,4 +83,58 @@ final class FlowExecutionOptionsTest extends TestCase
 
         FlowExecutionOptions::make(subject: str_repeat('s', FlowExecutionOptions::MAX_IDENTIFIER_LENGTH + 1));
     }
+
+    public function test_v3_fields_are_exposed_and_validated(): void
+    {
+        $o = FlowExecutionOptions::make(maxSteps: 50, maxFanOut: 200, metadata: ['automazione_id' => 7], queue: 'automazioni-azioni');
+
+        $this->assertSame(50, $o->maxSteps);
+        $this->assertSame(200, $o->maxFanOut);
+        $this->assertSame(['automazione_id' => 7], $o->metadata);
+        $this->assertSame('automazioni-azioni', $o->queue);
+    }
+
+    public function test_v3_fields_default_to_null_and_empty(): void
+    {
+        $o = new FlowExecutionOptions;
+
+        $this->assertNull($o->maxSteps);
+        $this->assertNull($o->maxFanOut);
+        $this->assertSame([], $o->metadata);
+        $this->assertNull($o->queue);
+    }
+
+    public function test_non_positive_limits_are_rejected(): void
+    {
+        $this->expectException(FlowInputException::class);
+
+        FlowExecutionOptions::make(maxSteps: 0);
+    }
+
+    public function test_non_positive_fan_out_is_rejected(): void
+    {
+        $this->expectException(FlowInputException::class);
+
+        FlowExecutionOptions::make(maxFanOut: -1);
+    }
+
+    public function test_metadata_must_be_json_encodable(): void
+    {
+        $this->expectException(FlowInputException::class);
+
+        FlowExecutionOptions::make(metadata: ['bad' => "\xB1\x31"]);
+    }
+
+    public function test_metadata_rejects_objects(): void
+    {
+        $this->expectException(FlowInputException::class);
+
+        FlowExecutionOptions::make(metadata: ['obj' => new \stdClass]);
+    }
+
+    public function test_blank_queue_normalizes_to_null(): void
+    {
+        $this->assertNull(FlowExecutionOptions::make(queue: '   ')->queue);
+        $this->assertSame('q', FlowExecutionOptions::make(queue: ' q ')->queue);
+    }
 }

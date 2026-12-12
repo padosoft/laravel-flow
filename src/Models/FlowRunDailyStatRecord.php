@@ -20,7 +20,9 @@ use Illuminate\Database\Eloquent\Model;
  * @property \DateTimeInterface|null $created_at
  * @property \DateTimeInterface|null $updated_at
  *
- * @internal (the table is the contract: hosts may query flow_run_daily_stats)
+ * The table is the contract (hosts may query flow_run_daily_stats); the model is not.
+ *
+ * @internal
  */
 final class FlowRunDailyStatRecord extends Model
 {

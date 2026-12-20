@@ -15,6 +15,8 @@ use Padosoft\LaravelFlow\FlowExecutionOptions;
 use Padosoft\LaravelFlow\Graph\GraphDefinition;
 use Padosoft\LaravelFlow\Graph\GraphSerializer;
 use Padosoft\LaravelFlow\IssuedApprovalToken;
+use Padosoft\LaravelFlow\Node\NodeRegistry;
+use Padosoft\LaravelFlow\Node\ProducesRunResponse;
 
 /**
  * Synchronous graph executor: the correctness reference for the queued
@@ -39,6 +41,7 @@ final class GraphRunner
         private readonly string $compensationStrategy = GraphSaga::STRATEGY_REVERSE_ORDER,
         private readonly ?GraphProgressBroadcaster $progressBroadcaster = null,
         private readonly ?GraphEvents $events = null,
+        private readonly ?NodeRegistry $registry = null,
     ) {}
 
     /**
@@ -242,7 +245,54 @@ final class GraphRunner
             }
         }
 
-        return new GraphRunResult($runId, $runState, $states, $outputs, $errors, $approvalTokens);
+        $nodeTypes = [];
+
+        foreach ($graph->topologicalOrder() as $id) {
+            $node = $graph->node($id);
+
+            if ($node !== null) {
+                $nodeTypes[$id] = $node->type;
+            }
+        }
+
+        return new GraphRunResult($runId, $runState, $states, $outputs, $errors, $approvalTokens, $nodeTypes, $this->runResponse($nodeTypes, $states, $outputs));
+    }
+
+    /**
+     * The `response` output of the last (topological order) succeeded node
+     * whose handler implements {@see ProducesRunResponse}; null when none.
+     *
+     * @param  array<string, string>  $nodeTypes
+     * @param  array<string, NodeState>  $states
+     * @param  array<string, array<string, mixed>>  $outputs
+     * @return array<string, mixed>|null
+     */
+    private function runResponse(array $nodeTypes, array $states, array $outputs): ?array
+    {
+        if ($this->registry === null) {
+            return null;
+        }
+
+        $response = null;
+
+        foreach ($nodeTypes as $id => $type) {
+            if (($states[$id] ?? null) !== NodeState::Succeeded || ! $this->registry->has($type)) {
+                continue;
+            }
+
+            if (! is_subclass_of($this->registry->get($type)->handlerClass, ProducesRunResponse::class)) {
+                continue;
+            }
+
+            $candidate = $outputs[$id]['response'] ?? null;
+
+            if (is_array($candidate)) {
+                /** @var array<string, mixed> $candidate */
+                $response = $candidate;
+            }
+        }
+
+        return $response;
     }
 
     /**

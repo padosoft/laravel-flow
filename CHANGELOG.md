@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [3.1.0] — 2026-12-20
+
+Launching published definitions on request (a person, a chat, a scheduler) with declared parameters, and getting an answer back. Additive only: no signature changed and the checksum of existing definitions is unchanged.
+
+### Added
+
+- **Input schema**: `Input\InputSchema` (`fromArray()`, `empty()`, `errorsFor()`, `isEmpty()`, `fields()`, `path()`, `toArray()`, `validate()`, `applyTo()`) with the types `string`, `integer`, `number`, `boolean`, `date`, `date_range`, `month`, `enum`, `ref` (single or `multiple`), limits (`min`, `max`, `max_length`) and relative defaults (`today`, `yesterday`, `tomorrow`, `current_month`, `previous_month`, `next_month`, `current_week`, `previous_week`, `last_7_days`, `last_30_days`). Undeclared input keys are dropped.
+- **`Exceptions\InputSchemaViolationException`** (extends `FlowInputException`): `errors()` = field key => code (`required`, `type`, `format`, `enum`, `min`, `max`, `max_length`, `range`); the message never contains the values.
+- **Validation before the run**: `dispatchDefinition()`, `runDefinition()` and `dryRunDefinition()` apply the schema stored in `metadata['input_schema']` before any write and run with the normalized input. `GraphValidator` refuses an invalid `input_schema` at publish.
+- **`FlowExecutionOptions::$timezone`** (IANA identifier, trailing constructor / `make()` parameter, kept by `withLimitDefaults()`): time zone of the relative defaults; default UTC.
+- **`FlowEngine::inputSchema(int|string $definitionId, ?int $version = null): InputSchema`**.
+- **Idempotent dispatch**: `dispatchDefinition()` / `dispatchGraph()` return the existing run of the same definition for an already-used `idempotencyKey` (no new run, no job), also when two dispatches race on the unique index; a key of another definition throws `FlowExecutionException`. **`FlowEngine::findRunIdByIdempotencyKey(string $key): ?string`**.
+- **Dry-run effects**: `GraphRunResult::$nodeTypes` (node id => type) and `GraphRunResult::effects()` (per-node `node_id`, `type`, `state`, `outputs`, `error`, topological order, skipped and blocked nodes included), filled for real and dry runs.
+- **Run response**: marker interface `Node\ProducesRunResponse`; built-in node **`flow.respond`** (`Executor\Nodes\RespondNode`, category `flow`, name «Respond») with optional inputs `in`, `text`, `columns`, `rows`, `attachments` and output `response` = `{text, columns, rows, attachments}` (text max 4000 characters, 8 columns, 50 rows, cells cut at 200 characters, 10 attachments, only http(s) or site-relative urls); `GraphRunResult::$response`; **`FlowEngine::runResponse(string $runId): ?array`** read back from the persisted node rows.
+- **`FlowEngine::waitForRun(string $runId, int $timeoutMs, int $pollMs = 200): ?string`**: terminal state of a run or null at the timeout (polls through `Illuminate\Support\Sleep`).
+- `GraphRunner` takes an optional trailing `?NodeRegistry $registry` (wired by the service provider) to resolve the response handlers.
+
 ## [3.0.0] — 2026-12-12
 
 3.0 is what a host application needs to run user-built automations on top of the graph engine: persisted definitions run by id, a host context (the tenant) carried into every job, per-run limits, preemptive timeouts, observability events, approval gates bound to approvers, a nested AND/OR conditions node, retries that never repeat a succeeded node, and pruning that keeps daily statistics. See [`docs/UPGRADE.md`](docs/UPGRADE.md#v2x--v30) before upgrading.

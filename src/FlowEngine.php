@@ -7,6 +7,7 @@ namespace Padosoft\LaravelFlow;
 use Closure;
 use DateTimeImmutable;
 use DateTimeInterface;
+use DateTimeZone;
 use Illuminate\Cache\ArrayStore;
 use Illuminate\Contracts\Bus\Dispatcher as BusDispatcher;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
@@ -16,6 +17,8 @@ use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Database\QueryException;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Sleep;
 use InvalidArgumentException;
 use JsonException;
 use Padosoft\LaravelFlow\Contracts\ApprovalRepository;
@@ -54,10 +57,13 @@ use Padosoft\LaravelFlow\Graph\Exceptions\InvalidGraphException;
 use Padosoft\LaravelFlow\Graph\GraphDefinition;
 use Padosoft\LaravelFlow\Graph\GraphSerializer;
 use Padosoft\LaravelFlow\Graph\StoredDefinition;
+use Padosoft\LaravelFlow\Input\InputSchema;
 use Padosoft\LaravelFlow\Jobs\RunFlowJob;
 use Padosoft\LaravelFlow\Models\FlowApprovalRecord;
 use Padosoft\LaravelFlow\Models\FlowRunNodeRecord;
 use Padosoft\LaravelFlow\Models\FlowRunRecord;
+use Padosoft\LaravelFlow\Node\NodeRegistry;
+use Padosoft\LaravelFlow\Node\ProducesRunResponse;
 use Padosoft\LaravelFlow\Persistence\EloquentWebhookOutboxRepository;
 use Padosoft\LaravelFlow\Persistence\ErrorMessageRedactor;
 use Padosoft\LaravelFlow\Persistence\PayloadRedactorResolution;
@@ -362,6 +368,12 @@ class FlowEngine
      * to per-node jobs. Returns the new run id. Requires persistence to be
      * enabled (the queued path coordinates through the run/node rows).
      *
+     * Idempotent with `FlowExecutionOptions::$idempotencyKey`: when a run of
+     * the same definition name already used the key, its id is returned and
+     * nothing is created or queued (also when two dispatches race on the
+     * unique index); a key used by another definition throws
+     * {@see FlowExecutionException}.
+     *
      * @param  array<string, mixed>  $input
      */
     public function dispatchGraph(GraphDefinition $graph, array $input, ?FlowExecutionOptions $options = null, string $definitionName = 'graph'): string
@@ -376,14 +388,24 @@ class FlowEngine
      * version must be published. The run is pinned to that version
      * (`definition_version` / `definition_checksum`). Returns the run id.
      *
+     * When the version declares an input schema (`metadata['input_schema']`,
+     * see {@see InputSchema}) the input is validated and normalized BEFORE
+     * anything is written: an invalid input throws
+     * {@see Exceptions\InputSchemaViolationException} and leaves no run.
+     * With an `idempotencyKey` already used by a run of the same definition
+     * the existing run id is returned (no new run, no job); see
+     * {@see self::dispatchGraph()}.
+     *
      * @param  array<string, mixed>  $input
      *
      * @throws DefinitionNotFoundException
      * @throws DefinitionLifecycleException
+     * @throws Exceptions\InputSchemaViolationException
      */
     public function dispatchDefinition(int|string $definitionId, ?int $version, array $input, ?FlowExecutionOptions $options = null): string
     {
         [$stored, $graph] = $this->resolveStoredDefinition($definitionId, $version);
+        $input = $this->applyInputSchema($graph, $stored->name, $input, $options);
 
         return $this->dispatchGraphPinned($graph, $input, $options, $stored->name, new DefinitionPin($stored->version, $stored->checksum));
     }
@@ -397,6 +419,7 @@ class FlowEngine
     public function runDefinition(int|string $definitionId, ?int $version, array $input, ?FlowExecutionOptions $options = null): GraphRunResult
     {
         [$stored, $graph] = $this->resolveStoredDefinition($definitionId, $version);
+        $input = $this->applyInputSchema($graph, $stored->name, $input, $options);
 
         return $this->graphRunner()->run($graph, $input, $this->withConfiguredLimits($options), false, $stored->name, $this->contextResolver()->capture(), new DefinitionPin($stored->version, $stored->checksum));
     }
@@ -410,8 +433,173 @@ class FlowEngine
     public function dryRunDefinition(int|string $definitionId, ?int $version, array $input, ?FlowExecutionOptions $options = null): GraphRunResult
     {
         [$stored, $graph] = $this->resolveStoredDefinition($definitionId, $version);
+        $input = $this->applyInputSchema($graph, $stored->name, $input, $options);
 
         return $this->graphRunner()->run($graph, $input, $this->withConfiguredLimits($options), true, $stored->name, $this->contextResolver()->capture());
+    }
+
+    /**
+     * The input schema of a persisted definition version (same resolution
+     * rules as {@see self::dispatchDefinition()}); an empty schema when the
+     * version declares none. Hosts render launch forms from it.
+     *
+     * @throws DefinitionNotFoundException
+     * @throws DefinitionLifecycleException
+     */
+    public function inputSchema(int|string $definitionId, ?int $version = null): InputSchema
+    {
+        [$stored, $graph] = $this->resolveStoredDefinition($definitionId, $version);
+
+        return $this->inputSchemaOf($graph, $stored->name);
+    }
+
+    /**
+     * Id of the run started with the given idempotency key, or null (also
+     * when persistence is disabled).
+     */
+    public function findRunIdByIdempotencyKey(string $key): ?string
+    {
+        $key = trim($key);
+        $store = $this->storeForExecution(false);
+
+        if ($key === '' || $store === null) {
+            return null;
+        }
+
+        try {
+            $record = $store->runs()->findByIdempotencyKey($key);
+        } catch (QueryException $e) {
+            throw $this->flowPersistenceUnavailableException($e);
+        }
+
+        return $record instanceof FlowRunRecord ? (string) $record->id : null;
+    }
+
+    /**
+     * The answer of a persisted run to its caller, read from its node rows:
+     * the `response` output of the last succeeded node (by sequence) whose
+     * handler — resolved from the node type through the {@see NodeRegistry} —
+     * implements {@see ProducesRunResponse}. Null when there is none yet (a
+     * queued run still in progress) or persistence is disabled. Outputs are
+     * read as stored, so the persistence redaction applies.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function runResponse(string $runId): ?array
+    {
+        $store = $this->storeForExecution(false);
+
+        if ($store === null) {
+            return null;
+        }
+
+        /** @var NodeRegistry $registry */
+        $registry = $this->container->make(NodeRegistry::class);
+
+        try {
+            $rows = $store->runNodes()->forRun($runId)->all();
+        } catch (QueryException $e) {
+            throw $this->flowPersistenceUnavailableException($e);
+        }
+
+        usort($rows, static fn (FlowRunNodeRecord $a, FlowRunNodeRecord $b): int => [$a->sequence ?? PHP_INT_MAX, $a->id] <=> [$b->sequence ?? PHP_INT_MAX, $b->id]);
+        $response = null;
+
+        foreach ($rows as $row) {
+            if ($row->status !== NodeState::Succeeded->value || ! $registry->has($row->node_type)) {
+                continue;
+            }
+
+            if (! is_subclass_of($registry->get($row->node_type)->handlerClass, ProducesRunResponse::class)) {
+                continue;
+            }
+
+            $candidate = is_array($row->outputs) ? ($row->outputs['response'] ?? null) : null;
+
+            if (is_array($candidate)) {
+                /** @var array<string, mixed> $candidate */
+                $response = $candidate;
+            }
+        }
+
+        return $response;
+    }
+
+    /**
+     * Wait up to `$timeoutMs` for a persisted run to reach a terminal state
+     * and return it (`RunState->value`), or null when it is still in progress
+     * when the time is up — for short launches from a chat. Polls every
+     * `$pollMs` through {@see Sleep} (fakeable in tests); with the `sync`
+     * queue the run is already terminal and this returns at once.
+     *
+     * @throws FlowExecutionException when the run does not exist or persistence is disabled
+     */
+    public function waitForRun(string $runId, int $timeoutMs, int $pollMs = 200): ?string
+    {
+        $store = $this->storeForExecution(false);
+
+        if ($store === null) {
+            throw new FlowExecutionException('Waiting for a run requires persistence to be enabled.');
+        }
+
+        $timeoutMs = max(0, $timeoutMs);
+        $pollMs = max(1, $pollMs);
+        $waited = 0;
+
+        while (true) {
+            $state = RunState::tryFrom($this->findRunRecordOrFail($store, $runId)->status);
+
+            if ($state !== null && $state->isTerminal()) {
+                return $state->value;
+            }
+
+            if ($waited >= $timeoutMs) {
+                return null;
+            }
+
+            $step = min($pollMs, $timeoutMs - $waited);
+            Sleep::for($step)->milliseconds();
+            $waited += $step;
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @return array<string, mixed>
+     */
+    private function applyInputSchema(GraphDefinition $graph, string $definitionName, array $input, ?FlowExecutionOptions $options): array
+    {
+        $schema = $this->inputSchemaOf($graph, $definitionName);
+
+        if ($schema->isEmpty()) {
+            return $input;
+        }
+
+        $timezone = new DateTimeZone($options->timezone ?? 'UTC');
+
+        /** @var array<string, mixed> $normalized */
+        $normalized = $schema->applyTo($input, $timezone, $this->now()->setTimezone($timezone));
+
+        return $normalized;
+    }
+
+    private function inputSchemaOf(GraphDefinition $graph, string $definitionName): InputSchema
+    {
+        $schema = $graph->metadata['input_schema'] ?? null;
+
+        if ($schema === null || $schema === []) {
+            return InputSchema::empty();
+        }
+
+        if (! is_array($schema)) {
+            throw new FlowExecutionException(sprintf('Flow definition [%s] has an invalid input schema.', $definitionName));
+        }
+
+        try {
+            return InputSchema::fromArray($schema);
+        } catch (InvalidArgumentException $e) {
+            throw new FlowExecutionException(sprintf('Flow definition [%s] has an invalid input schema.', $definitionName), 0, $e);
+        }
     }
 
     /**
@@ -450,11 +638,33 @@ class FlowEngine
         }
 
         $options = $this->withConfiguredLimits($options);
+
+        // Idempotent dispatch: a key already used by a run of the SAME
+        // definition returns that run (no new run, no job); a key of another
+        // definition is refused. A concurrent dispatch that wins the race on
+        // the unique index is resolved the same way.
+        $existingRunId = $this->existingGraphRunForIdempotency($options, $definitionName);
+
+        if ($existingRunId !== null) {
+            return $existingRunId;
+        }
+
         $executionContext = $this->contextResolver()->capture();
 
         /** @var QueueGraphCoordinator $coordinator */
         $coordinator = $this->container->make(QueueGraphCoordinator::class);
-        $runId = $coordinator->start($graph, $input, $options, $definitionName, $executionContext, $pin, $rootRunId);
+
+        try {
+            $runId = $coordinator->start($graph, $input, $options, $definitionName, $executionContext, $pin, $rootRunId);
+        } catch (UniqueConstraintViolationException $e) {
+            $existingRunId = $this->existingGraphRunForIdempotency($options, $definitionName);
+
+            if ($existingRunId === null) {
+                throw $e;
+            }
+
+            return $existingRunId;
+        }
 
         /** @var BusDispatcher $bus */
         $bus = $this->container->make(BusDispatcher::class);
@@ -3701,6 +3911,31 @@ class FlowEngine
         }
 
         $store->runs()->create($attributes);
+    }
+
+    private function existingGraphRunForIdempotency(FlowExecutionOptions $options, string $definitionName): ?string
+    {
+        $store = $this->storeForExecution(false);
+
+        if ($store === null || $options->idempotencyKey === null) {
+            return null;
+        }
+
+        try {
+            $existing = $store->runs()->findByIdempotencyKey($options->idempotencyKey);
+        } catch (QueryException $e) {
+            throw $this->flowPersistenceUnavailableException($e);
+        }
+
+        if (! ($existing instanceof FlowRunRecord)) {
+            return null;
+        }
+
+        if ($existing->definition_name !== $definitionName) {
+            throw new FlowExecutionException('The supplied idempotency key is already associated with a different flow definition.');
+        }
+
+        return (string) $existing->id;
     }
 
     private function existingRunForIdempotency(

@@ -62,6 +62,7 @@ use Padosoft\LaravelFlow\Executor\Nodes\ConditionsNode;
 use Padosoft\LaravelFlow\Executor\Nodes\ForEachNode;
 use Padosoft\LaravelFlow\Executor\Nodes\MapNode;
 use Padosoft\LaravelFlow\Executor\Nodes\MergeNode;
+use Padosoft\LaravelFlow\Executor\Nodes\RespondNode;
 use Padosoft\LaravelFlow\Executor\Nodes\SubFlowNode;
 use Padosoft\LaravelFlow\Executor\QueueGraphCoordinator;
 use Padosoft\LaravelFlow\Executor\ReadinessResolver;
@@ -112,6 +113,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         MapNode::class,
         ApprovalGateNode::class,
         ConditionsNode::class,
+        RespondNode::class,
     ];
 
     public function register(): void
@@ -416,6 +418,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
                 $this->graphCompensationStrategy($app),
                 $app->make(GraphProgressBroadcaster::class),
                 new GraphEvents($app),
+                $app->make(NodeRegistry::class),
             );
         });
         $this->app->bind(ChildFlowRunner::class, fn (Container $app): ChildFlowRunner => new ChildFlowRunner(

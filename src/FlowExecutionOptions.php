@@ -55,6 +55,13 @@ final readonly class FlowExecutionOptions
     public ?string $queue;
 
     /**
+     * Time zone (IANA identifier, e.g. `Europe/Rome`) the run input is read
+     * in: relative defaults of the definition's input schema (`today`,
+     * `previous_month`, ...) resolve against "now" in this zone. null = UTC.
+     */
+    public ?string $timezone;
+
+    /**
      * @param  array<string, scalar|array<mixed>|null>  $metadata
      */
     public function __construct(
@@ -66,6 +73,7 @@ final readonly class FlowExecutionOptions
         ?int $maxFanOut = null,
         array $metadata = [],
         ?string $queue = null,
+        ?string $timezone = null,
     ) {
         $this->correlationId = $this->normalize($correlationId, 'correlation id');
         $this->idempotencyKey = $this->normalize($idempotencyKey, 'idempotency key');
@@ -79,6 +87,7 @@ final readonly class FlowExecutionOptions
         $this->maxFanOut = $this->positive($maxFanOut, 'max fan-out');
         $this->metadata = $this->validMetadata($metadata);
         $this->queue = $this->normalize($queue, 'queue');
+        $this->timezone = $this->validTimezone($this->normalize($timezone, 'timezone'));
     }
 
     /**
@@ -93,8 +102,9 @@ final readonly class FlowExecutionOptions
         ?int $maxFanOut = null,
         array $metadata = [],
         ?string $queue = null,
+        ?string $timezone = null,
     ): self {
-        return new self($correlationId, $idempotencyKey, $replayedFromRunId, $subject, $maxSteps, $maxFanOut, $metadata, $queue);
+        return new self($correlationId, $idempotencyKey, $replayedFromRunId, $subject, $maxSteps, $maxFanOut, $metadata, $queue, $timezone);
     }
 
     /**
@@ -111,6 +121,7 @@ final readonly class FlowExecutionOptions
             $this->maxFanOut ?? $maxFanOut,
             $this->metadata,
             $this->queue,
+            $this->timezone,
         );
     }
 
@@ -126,6 +137,21 @@ final readonly class FlowExecutionOptions
         }
 
         return ['max_steps' => $this->maxSteps, 'max_fan_out' => $this->maxFanOut];
+    }
+
+    private function validTimezone(?string $timezone): ?string
+    {
+        if ($timezone === null) {
+            return null;
+        }
+
+        try {
+            new \DateTimeZone($timezone);
+        } catch (\Exception) {
+            throw new FlowInputException('Flow execution timezone must be a valid time zone identifier.');
+        }
+
+        return $timezone;
     }
 
     private function positive(?int $value, string $field): ?int

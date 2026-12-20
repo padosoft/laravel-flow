@@ -137,4 +137,22 @@ final class FlowExecutionOptionsTest extends TestCase
         $this->assertNull(FlowExecutionOptions::make(queue: '   ')->queue);
         $this->assertSame('q', FlowExecutionOptions::make(queue: ' q ')->queue);
     }
+
+    public function test_timezone_is_normalized_validated_and_kept_by_limit_defaults(): void
+    {
+        $this->assertNull((new FlowExecutionOptions)->timezone);
+        $this->assertNull(FlowExecutionOptions::make(timezone: '  ')->timezone);
+
+        $options = FlowExecutionOptions::make(queue: 'q', timezone: ' Europe/Rome ');
+        $this->assertSame('Europe/Rome', $options->timezone);
+        $this->assertSame('Europe/Rome', $options->withLimitDefaults(10, 5)->timezone);
+        $this->assertSame('q', $options->withLimitDefaults(10, 5)->queue);
+    }
+
+    public function test_invalid_timezone_is_refused(): void
+    {
+        $this->expectException(FlowInputException::class);
+
+        FlowExecutionOptions::make(timezone: 'Mars/Olympus');
+    }
 }

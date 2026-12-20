@@ -8,6 +8,7 @@ use Padosoft\LaravelFlow\Conditions\ConditionEvaluator;
 use Padosoft\LaravelFlow\Conditions\InvalidConditionException;
 use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
 use Padosoft\LaravelFlow\Graph\Exceptions\InvalidGraphException;
+use Padosoft\LaravelFlow\Input\InputSchema;
 use Padosoft\LaravelFlow\Node\Exceptions\UnknownNodeTypeException;
 use Padosoft\LaravelFlow\Node\NodeRegistry;
 use Padosoft\LaravelFlow\Provenance\TaintAnalyzer;
@@ -169,6 +170,20 @@ final class GraphValidator
                 ConditionEvaluator::validate(is_array($node->config['group']) ? $node->config['group'] : []);
             } catch (InvalidConditionException $e) {
                 $violations[] = "Node [{$node->id}]: {$e->getMessage()}";
+            }
+        }
+
+        // Declared run parameters (metadata.input_schema, see InputSchema):
+        // a malformed schema is rejected at publish, not at the first launch.
+        if (array_key_exists('input_schema', $graph->metadata) && $graph->metadata['input_schema'] !== null) {
+            $schema = $graph->metadata['input_schema'];
+
+            if (! is_array($schema)) {
+                $violations[] = 'Input schema: must be an array.';
+            } else {
+                foreach (InputSchema::errorsFor($schema) as $error) {
+                    $violations[] = "Input schema: {$error}.";
+                }
             }
         }
 

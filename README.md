@@ -511,6 +511,75 @@ Fields are dotted paths into the data by default; bind `Contracts\ConditionField
 
 **Statistics.** `flow:prune` keeps daily counts per definition in `flow_run_daily_stats` before deleting old runs.
 
+### Launching procedures on request (3.1)
+
+3.1 adds what a host needs to let people (or a chat, or a scheduler) launch a published definition with parameters and get an answer back. Everything is additive: no signature changed and the checksum of existing definitions is the same.
+
+#### Input schema
+
+A definition declares its parameters in its graph metadata, `metadata['input_schema']` (no new envelope field, so existing checksums do not move). `dispatchDefinition()`, `runDefinition()` and `dryRunDefinition()` validate and normalize the input **before anything is written**: an invalid launch throws `Exceptions\InputSchemaViolationException` and leaves no run, and the run only ever sees the normalized values (undeclared keys are dropped).
+
+```php
+use Padosoft\LaravelFlow\Exceptions\InputSchemaViolationException;
+use Padosoft\LaravelFlow\Graph\GraphDefinition;
+use Padosoft\LaravelFlow\Input\InputSchema;
+
+$graph = new GraphDefinition($nodes, $connections, ['input_schema' => [
+    'path' => '',                       // '' = the whole input; or a dotted path such as 'data.params'
+    'fields' => [
+        ['key' => 'period', 'type' => 'date_range', 'required' => true, 'default' => 'previous_month'],
+        ['key' => 'format', 'type' => 'enum', 'options' => ['pdf', 'xlsx'], 'default' => 'pdf'],
+        ['key' => 'people', 'type' => 'ref', 'ref_type' => 'person', 'multiple' => true, 'max' => 50],
+        ['key' => 'notify', 'type' => 'boolean', 'default' => false],
+    ],
+]]);
+
+try {
+    $runId = Flow::dispatchDefinition('monthly-report', null, $request->all(), FlowExecutionOptions::make(timezone: 'Europe/Rome'));
+} catch (InputSchemaViolationException $e) {
+    $e->errors();   // ['people' => 'max'] — field key => code, never the values
+}
+
+$form = Flow::inputSchema('monthly-report')->fields();    // render the launch form
+InputSchema::errorsFor($schemaFromAForm);                 // list<string>, validate before saving
+```
+
+Types: `string` (trimmed, `max_length` default 200, at most 2000), `integer`, `number`, `boolean` (true/false, 1/0, "1"/"0", "true"/"false", "si"/"no"), `date` (`Y-m-d`), `date_range` (`{from, to}`), `month` (`Y-m`), `enum` (`options`), `ref` (an id of a host object: positive int or string up to 64 characters; `multiple` = a list of unique ids, at most `max`, default 200). `min` / `max` bound numbers, string lengths and the size of a multiple ref. At most 30 fields with keys matching `^[a-z][a-z0-9_]{0,39}$`. Defaults of `date`, `month` and `date_range` may be a relative token — `today`, `yesterday`, `tomorrow`, `current_month`, `previous_month`, `next_month`, `current_week` (Monday–Sunday), `previous_week`, `last_7_days`, `last_30_days` — resolved against now in `FlowExecutionOptions::$timezone` (default UTC). A missing, null or empty value takes the default, else fails with `required` when the field is required, else is null. Error codes: `required`, `type`, `format`, `enum`, `min`, `max`, `max_length`, `range`. `GraphValidator` refuses to publish a definition whose `input_schema` is not valid.
+
+#### Idempotent dispatch
+
+`dispatchDefinition()` and `dispatchGraph()` honour `FlowExecutionOptions::$idempotencyKey`: when a run of the **same definition** already used the key, its id is returned and nothing is created or queued — also when two launches race on the unique index (the loser reads the winner back). A key already used by another definition throws `FlowExecutionException`. `Flow::findRunIdByIdempotencyKey($key)` returns the run id or null.
+
+```php
+$runId = Flow::dispatchDefinition('monthly-report', null, $input, FlowExecutionOptions::make(idempotencyKey: "launch:{$requestId}"));
+```
+
+#### Dry-run effects
+
+`GraphRunResult` now carries `$nodeTypes` (node id => type, topological order) and `effects()`: one entry per node that reached a state — skipped and blocked nodes included — with `node_id`, `type`, `state`, `outputs` and `error`, in topological order. In a dry run every handler receives `NodeContext::$dryRun = true` (nodes with side effects return `NodeResult::dryRunSkipped()`), the outputs of the nodes that ran are in `nodeOutputs`, and nothing is written.
+
+```php
+foreach (Flow::dryRunDefinition('monthly-report', null, $input)->effects() as $effect) {
+    // ['node_id' => 'send', 'type' => 'mail.send', 'state' => 'skipped', 'outputs' => [], 'error' => null]
+}
+```
+
+#### Run response
+
+The built-in `flow.respond` node (category `flow`, name «Respond») is the run's answer to whoever launched it. Optional inputs: `in` (any, only to order it after its upstream), `text` (a string, or an array with a `testo` / `text` key — wire a text-writing node's output straight in), `columns` (`list<{key, label}>`, max 8), `rows` (`list<array<string, scalar|null>>`, max 50, only the column keys are kept, strings cut at 200 characters; with no columns they come from the first row), `attachments` (`list<{name, url?, ref?, mime?, size?, expires_at?}>`, max 10; a url must be http(s) or a site-relative path). Output `response` = `{text (max 4000 characters), columns, rows, attachments}`. It has no side effect, so it runs in dry runs too.
+
+```php
+$result = Flow::runDefinition('monthly-report', null, $input);
+$result->response;                    // the response of the last succeeded flow.respond node, or null
+
+$runId = Flow::dispatchDefinition('monthly-report', null, $input);
+if (Flow::waitForRun($runId, timeoutMs: 8000) !== null) {   // terminal state, or null when still running
+    $answer = Flow::runResponse($runId);                    // read back from the persisted node rows
+}
+```
+
+Any handler can provide the response by implementing the marker interface `Node\ProducesRunResponse` (its `response` output is used). `waitForRun()` polls through `Illuminate\Support\Sleep` (fake it in tests) and returns at once with the `sync` queue.
+
 ---
 
 ## Configuration reference

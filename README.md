@@ -38,6 +38,7 @@ $dryRun = Flow::dryRun ('promotion.create', $input);   // simulate, no writes
 - [Why this package](#why-this-package)
 - [Design rationale](#design-rationale)
 - [Features at a glance](#features-at-a-glance)
+- [Embedded mode](#embedded-mode)
 - [Web admin UI](#web-admin-ui)
 - [Comparison vs alternatives](#comparison-vs-alternatives)
 - [Installation](#installation)
@@ -131,6 +132,7 @@ When `audit_trail_enabled` is enabled, normal-case step and compensation transit
 - **Parallel compensation strategy** — `compensation_strategy=parallel` batches completed compensators through Laravel Concurrency when compensators are safe to run without reverse-order dependencies.
 - **Testbench-friendly** — TestCase + stubs ready to copy.
 - **🚀 AI vibe-coding pack included** — `.claude/` directory with skills, rules, agents, commands, and the Padosoft Copilot review loop pre-wired.
+- **Embedded mode (3.2, opt-in)** — `persistence.mode=embedded` lets a host keep run state, approvals, and outbox on its own tables. Flow joins an already-open transaction on the store connection, commits a local node handler together with the node row, and pauses `flow.approval` on a host gate. The default `owned` mode is unchanged from 3.1. See [Embedded mode](#embedded-mode) and [`docs/EMBEDDED_MODE.md`](docs/EMBEDDED_MODE.md).
 - **PHP 8.5 × Laravel 13** on every CI run (3.0), PHPStan level 8 with no baseline.
 
 ---
@@ -174,7 +176,7 @@ Legend: `✅ YES` means the capability is first-class in the current product, `�
 | Opt-in live broadcasting of run/node progress | ✅ YES - `laravel-flow.broadcasting.enabled` streams node transitions + an aggregate progress snapshot on a private per-run channel over whatever driver (Reverb/Pusher/etc.) the host app already configures; package only emits, zero dispatches when disabled | ❌ NO - not documented as a built-in capability; a Laravel Echo integration would be app-assembled on top of the package's own events | ⚠️ PARTIAL - the component dispatches Symfony EventDispatcher transition events (guard/enter/completed); wiring those to a browser (e.g. via Mercure) is entirely app-implemented, not part of the component | ❌ NO - no native WebSocket/browser broadcast; the Web UI polls workflow history over gRPC/HTTP, and pushing live updates to a browser is an app-assembled pattern | ❌ NO - no native WebSocket broadcast; EventBridge can react to execution state-change events, but wiring that to a browser (e.g. via AppSync) is an assembled solution, not a native feature |
 | Declarative trigger sources (schedule / event / webhook) | ✅ YES - the companion `padosoft/laravel-flow-connect` package ships three trigger types: `ScheduleTrigger` (a cron entry registered with Laravel's own Scheduler; malformed entries are skipped and logged, never fatal); `EventTrigger` (a host Laravel event maps to a run; a mapping failure never propagates into the host's own event-dispatch call stack); and an inbound signed `WebhookTrigger` (HMAC-SHA256 + timestamp-window replay protection, mirroring the package's own outbound webhook delivery scheme). All three implement one shared, `@api` `FlowTrigger` contract | ⚠️ PARTIAL - the sample app demonstrates a built-in webhook command that starts a workflow; schedule support exists at the durable-workflow server level, not confirmed as a declarative per-workflow package primitive; no documented host-Laravel-event trigger | ❌ NO - the Workflow component itself has no built-in trigger support; Symfony's separate Scheduler and Webhook components exist but require manually wiring an event subscriber to drive a transition | ⚠️ PARTIAL - first-class Schedules natively start a Workflow Execution on a cron/interval; no built-in signed inbound webhook - an app must implement its own HTTP endpoint calling the Temporal client to start or signal a workflow | ⚠️ PARTIAL - EventBridge Scheduler/Rules can start a state machine execution on a schedule or in response to an AWS event, but this is an external AWS service integration, not a package-native trigger; no built-in signed inbound webhook (requires an assembled API Gateway + Lambda solution) |
 | Host-supplied read scoping of the dashboard | ✅ YES - `Contracts\DashboardReadScope` lets the host inject its own row predicate, which `FlowDashboardReadModel` applies to all five base queries (runs, nodes, audit, approvals, outbox) rather than only the run list, so a run the list hides cannot be read by id either; the package ships no implementation and stays free of any tenancy model of its own | ❌ NO - no read-model contract exists, so there is nothing to scope; consumers query Eloquent records directly and own the boundary entirely | ❌ NO - the component has no read model or execution store to restrict | ⚠️ PARTIAL - Namespaces are the isolation boundary and a pluggable authorizer gates API calls, but the read surface is the service's own; there is no host-supplied row predicate applied inside a read path | ⚠️ PARTIAL - IAM policies scope which state machines and executions a principal may list or describe; the granularity is the AWS resource, not an application-defined row predicate |
-| Transaction-scoped transition writes | ⚠️ PARTIAL - step transitions use repository transactions and atomic upserts; compensation audit/finalization can be separate writes | ⚠️ PARTIAL - package/app persistence model | ⚠️ PARTIAL - marking store/app transaction concern | ✅ YES - managed event-history durability | ✅ YES - managed execution-history durability |
+| Transaction-scoped transition writes | ✅ YES - owned mode keeps 3.1 repository transactions; embedded mode joins the host transaction and commits a local node handler with the node row, while external-effect nodes run outside that transaction | ⚠️ PARTIAL - package/app persistence model | ⚠️ PARTIAL - marking store/app transaction concern | ✅ YES - managed event-history durability | ✅ YES - managed execution-history durability |
 | Runtime-abort recovery before surfacing infrastructure failures | ✅ YES - best-effort failure state plus compensation before rethrow | ⚠️ PARTIAL - retries/error handling, recovery policy is workflow-defined | ⚠️ PARTIAL - app-defined | ✅ YES - durable execution/retry recovery | ⚠️ PARTIAL - `Retry`, `Catch`, and redrive behavior |
 | Per-node retry / backoff / dead-letter | ✅ YES - `#[Retry(tries, backoff, timeout)]` per graph node (attribute or per-placement `config['retry']` override); an exhausted real retry budget (`tries > 1`) drives the node to a `dead_letter` state while a single failed attempt stays `failed` | ✅ YES - Temporal-style activity retry policies (max attempts, backoff) | ❌ NO - the state-machine component has no retry/backoff model (retry is app/Messenger-level) | ✅ YES - first-class activity `RetryPolicy` (initial interval, backoff coefficient, max attempts, non-retryable errors) | ✅ YES - per-state `Retry`/`Catch` with interval, backoff rate, and max attempts |
 | Retention pruning for persisted telemetry | ✅ YES - `flow:prune` keeps pending/running rows intact | ❌ NO - not documented as built-in | ❌ NO - app-defined | ⚠️ PARTIAL - service retention configuration, not package command | ⚠️ PARTIAL - managed history/log retention, not app command |
@@ -582,6 +584,35 @@ Any handler can provide the response by implementing the marker interface `Node\
 
 ---
 
+## Embedded mode
+
+Use embedded mode when the host already owns process state, approvals, outbox, and tenant isolation. Flow still runs the graph, dry-run, saga order, control nodes, and AI nodes.
+
+```php
+'persistence' => [
+    'enabled' => true,
+    'mode' => env('LARAVEL_FLOW_PERSISTENCE_MODE', 'owned'), // owned|embedded
+    'tenant_key' => env('LARAVEL_FLOW_TENANT_KEY', 'org_id'),
+],
+'embedded' => [
+    'system_connection' => env('LARAVEL_FLOW_SYSTEM_CONNECTION', null),
+],
+```
+
+Rules:
+
+- `FlowStore::transaction()` joins an open transaction on the store connection and leaves the commit to the host.
+- A local node handler and the node row share that commit. Retry backoff and inline timer sleep stay outside the node transaction. An open host transaction refuses a backoff greater than zero and an inline timer sleep.
+- Node units use `ManagesNodeTransactions` when the store implements it. A store that implements only `FlowStore` falls back to `transaction()`.
+- A node that calls the network or a model implements `Node\DeclaresExternalEffects`. Flow calls it with no open store transaction, then reopens and writes the node row. `Node\AppliesExternalResult::apply()` runs in that reopened transaction only after a successful external call. An open host transaction refuses the external call.
+- `flow:resume-due-timers` uses `SystemRunLookup`. Under PostgreSQL row security, set `embedded.system_connection` to a connection whose role has `BYPASSRLS`.
+- `flow.approval` calls the host gate chosen by `ApprovalGateResolver` (node config `approval_gate`, then node type). The host resumes with `Flow::resumeFromHostGate()` inside the decision transaction.
+- Bind `OutboxRepository` to the host publisher. Lease fencing applies only in embedded mode. Owned mode keeps the 3.1 `attempts` compare.
+- Jobs carry run id, domain id, and tenant. Re-running a job does not repeat a terminal node.
+- Publish `laravel-flow-embedded-migrations` only for embedded mode on the Flow tables. The standard migrations tag keeps global idempotency uniqueness.
+
+Hosts that stay on the owned store need no change. Full host checklist: [`docs/EMBEDDED_MODE.md`](docs/EMBEDDED_MODE.md).
+
 ## Configuration reference
 
 ```php
@@ -650,6 +681,9 @@ return [
 | ------------------------- | ---------------- | ------------------------------------------------------------------------------------------------- |
 | `default_storage`         | `null`           | DB connection used by persistence repositories. Inherits app default when `null`.                 |
 | `persistence.enabled`     | `false`          | Enables synchronous engine writes to `flow_runs` and `flow_run_nodes`; `flow_audit` writes also require `audit_trail_enabled=true` and a non-dry-run execution. Dry-runs do not write. |
+| `persistence.mode`        | `owned`          | `owned` keeps the 3.1 Eloquent store. `embedded` joins the host transaction and uses host gates/outbox when those contracts are bound. |
+| `persistence.tenant_key`  | `org_id`         | Column stamped on Flow rows in embedded mode when the host still uses those tables. |
+| `embedded.system_connection` | `null`        | Laravel connection whose role has `BYPASSRLS`, used by the timer sweeper under PostgreSQL row security. |
 | `persistence.redaction`   | common secrets   | Redacts configured JSON payload keys before run, step, and audit payloads are stored.             |
 | `persistence.retention.days` | `null`         | Default retention window for `php artisan flow:prune`; pass `--days` to override per run.         |
 | `queue.lock_store`        | `null`           | Cache store used for queued run locks and approval resume/reject locks. When `null`, `Flow::dispatch()` captures the current `cache.default` store into the job; queued workers require a shared atomic lock store, while process-local `array` is accepted only with the `sync` queue driver. Approval resume/reject always rejects `array`. |

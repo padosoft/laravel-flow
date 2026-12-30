@@ -491,6 +491,8 @@
 - Downstream approval-gate token reissue must also enforce the current pending token's expiry at the same conditional update. Retrying an older approved token cannot renew an already-expired later approval.
 - If an older approved token retry observes a later paused approval gate while the per-run decision lock is held elsewhere, return a retry diagnostic instead of reissuing without the lock or returning a paused run without a plain token.
 - Every additive migration must be added to `LaravelFlowServiceProvider::publishesMigrations()` and the service-provider publish smoke test in the same PR; package consumers rely on `vendor:publish --tag=laravel-flow-migrations`.
+- A migration that changes owned-store semantics, such as replacing the global `idempotency_key` unique with a per-tenant unique, belongs on `laravel-flow-embedded-migrations` only. Publishing it with the standard tag breaks 3.1 compatibility.
+- Outbox lease fencing is an embedded-mode rule. Column presence alone must not change owned completion, or a delivery that finishes after lease expiry is dropped and later redelivered.
 
 ## 2026-05-05 - Webhook Delivery Slice
 

@@ -15,6 +15,8 @@ use Illuminate\Support\Carbon;
  * @property string $status
  * @property array<string, mixed>|null $payload
  * @property int $attempts
+ * @property int|null $lease_epoch
+ * @property string|null $lease_owner
  * @property int $max_attempts
  * @property Carbon|null $available_at
  * @property Carbon|null $delivered_at
@@ -47,6 +49,7 @@ final class FlowWebhookOutboxRecord extends Model
     {
         return [
             'attempts' => 'integer',
+            'lease_epoch' => 'integer',
             'available_at' => 'immutable_datetime',
             'created_at' => 'immutable_datetime',
             'delivered_at' => 'immutable_datetime',

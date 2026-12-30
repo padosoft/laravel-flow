@@ -13,6 +13,8 @@ The published `config/laravel-flow.php` file controls persistence, queue locks, 
 ```php
 'persistence' => [
     'enabled' => env('LARAVEL_FLOW_PERSISTENCE_ENABLED', false),
+    'mode' => env('LARAVEL_FLOW_PERSISTENCE_MODE', 'owned'),
+    'tenant_key' => env('LARAVEL_FLOW_TENANT_KEY', 'org_id'),
     'redaction' => [
         'enabled' => true,
         'keys' => ['password', 'token', 'secret', 'api_key'],

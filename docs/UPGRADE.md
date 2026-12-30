@@ -25,6 +25,24 @@ If you currently depend on internal classes, switch to the matching public contr
 
 ---
 
+## v3.1 → v3.2
+
+No action is required if you stay on the owned store (`persistence.mode` omitted or `owned`). Bindings, tables, and `@api` signatures are unchanged.
+
+Embedded mode is opt-in (`persistence.mode = embedded`). Then:
+
+- Point `default_storage` at the domain connection.
+- Implement and bind the host contracts listed in [`docs/EMBEDDED_MODE.md`](EMBEDDED_MODE.md), or keep the Flow tables and publish `php artisan vendor:publish --tag=laravel-flow-embedded-migrations`.
+- Do not publish `2026_12_30_000002_embedded_idempotency_per_tenant` on an owned store. The standard `laravel-flow-migrations` tag leaves the global unique on `idempotency_key`.
+- Bind `ExecutionContextResolver` so `restore()` enters the tenant before any query.
+- Resume host-gate pauses with `Flow::resumeFromHostGate()` inside the decision transaction.
+- Custom embedded stores must implement `SystemRunLookup`. Under PostgreSQL row security, set `embedded.system_connection` to a `BYPASSRLS` connection before scheduling `flow:resume-due-timers`.
+- Implement `ManagesNodeTransactions` when the host store must keep a local node unit open across handler and node-row write. A `FlowStore`-only implementation falls back to `transaction()`.
+
+`laravel-flow-ai` ^2.1, `laravel-flow-connect` ^2.1, and `laravel-flow-admin` ^3.x keep working on the owned store. In embedded mode the admin still reads Flow tables unless the host exposes the same read model.
+
+---
+
 ## v2.x → v3.0
 
 ### Requirements

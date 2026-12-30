@@ -12,6 +12,7 @@ use Illuminate\Contracts\Queue\ShouldQueueAfterCommit;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Support\Facades\Date;
 use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
+use Padosoft\LaravelFlow\Embedded\JobTenant;
 use Padosoft\LaravelFlow\Executor\NodeExecutor;
 use Padosoft\LaravelFlow\Executor\TimerResumer;
 use Padosoft\LaravelFlow\Node\NodeResult;
@@ -52,6 +53,7 @@ final class ResumeTimerJob implements ShouldQueueAfterCommit
     public function handle(ExecutionContextResolver $context, Container $container): void
     {
         $context->restore($this->executionContext, function () use ($container): void {
+            JobTenant::activate($container, $this->executionContext);
             $this->process(
                 $container->make(TimerResumer::class),
                 $container->make(BusDispatcher::class),

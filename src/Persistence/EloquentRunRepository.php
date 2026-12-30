@@ -4,16 +4,22 @@ declare(strict_types=1);
 
 namespace Padosoft\LaravelFlow\Persistence;
 
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\Schema;
 use Padosoft\LaravelFlow\Contracts\ConditionalRunRepository;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Contracts\RunRepository;
+use Padosoft\LaravelFlow\Contracts\SystemRunLookup;
+use Padosoft\LaravelFlow\Contracts\TenantStamp;
+use Padosoft\LaravelFlow\Embedded\NullTenantStamp;
+use Padosoft\LaravelFlow\Embedded\TenantColumnGuard;
 use Padosoft\LaravelFlow\Models\FlowRunRecord;
 use RuntimeException;
 
 /**
  * @internal
  */
-final class EloquentRunRepository implements ConditionalRunRepository, RunRepository
+final class EloquentRunRepository implements ConditionalRunRepository, RunRepository, SystemRunLookup
 {
     /**
      * @var list<string>
@@ -31,15 +37,20 @@ final class EloquentRunRepository implements ConditionalRunRepository, RunReposi
         'status',
     ];
 
+    private ?bool $hasTenantColumn = null;
+
     public function __construct(
         private readonly ?string $connection,
         private readonly PayloadRedactor $redactor,
+        private readonly TenantStamp $tenant = new NullTenantStamp,
+        private readonly bool $embedded = false,
+        private readonly ?string $systemConnection = null,
     ) {}
 
     public function create(array $attributes): FlowRunRecord
     {
         $model = $this->newModel();
-        $model->forceFill($this->redact($attributes))->save();
+        $model->forceFill($this->stamp($this->redact($attributes)))->save();
 
         return $model->refresh();
     }
@@ -86,19 +97,79 @@ final class EloquentRunRepository implements ConditionalRunRepository, RunReposi
 
     public function find(string $runId): ?FlowRunRecord
     {
-        return $this->newModel()->newQuery()->find($runId);
+        $query = $this->newModel()->newQuery()->where('id', $runId);
+        $this->scopeTenant($query);
+
+        return $query->first();
+    }
+
+    public function findForSystem(string $runId): ?FlowRunRecord
+    {
+        $connection = $this->systemConnection ?? $this->connection;
+
+        return (new FlowRunRecord)->setConnection($connection)->newQuery()->where('id', $runId)->first();
     }
 
     public function findByIdempotencyKey(string $idempotencyKey): ?FlowRunRecord
     {
-        return $this->newModel()->newQuery()
-            ->where('idempotency_key', $idempotencyKey)
-            ->first();
+        $query = $this->newModel()->newQuery()
+            ->where('idempotency_key', $idempotencyKey);
+        $this->scopeTenant($query);
+
+        return $query->first();
     }
 
     private function newModel(): FlowRunRecord
     {
         return (new FlowRunRecord)->setConnection($this->connection);
+    }
+
+    /**
+     * @param  array<string, mixed>  $attributes
+     * @return array<string, mixed>
+     */
+    private function stamp(array $attributes): array
+    {
+        TenantColumnGuard::require($this->embedded, $this->tenantColumnExists(), 'flow_runs', $this->tenant->tenantKey());
+
+        if (! $this->embedded) {
+            return $attributes;
+        }
+
+        $tenantId = $this->tenant->tenantId();
+
+        if ($tenantId !== null) {
+            $attributes[$this->tenant->tenantKey()] = $tenantId;
+        }
+
+        return $attributes;
+    }
+
+    /**
+     * @param  Builder<FlowRunRecord>  $query
+     */
+    private function scopeTenant(mixed $query): void
+    {
+        TenantColumnGuard::require($this->embedded, $this->tenantColumnExists(), 'flow_runs', $this->tenant->tenantKey());
+
+        if (! $this->embedded) {
+            return;
+        }
+
+        $tenantId = $this->tenant->tenantId();
+
+        if ($tenantId === null) {
+            $query->whereRaw('1 = 0');
+
+            return;
+        }
+
+        $query->where($this->tenant->tenantKey(), $tenantId);
+    }
+
+    private function tenantColumnExists(): bool
+    {
+        return $this->hasTenantColumn ??= Schema::connection($this->connection)->hasColumn('flow_runs', $this->tenant->tenantKey());
     }
 
     /**

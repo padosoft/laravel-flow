@@ -48,3 +48,53 @@ jobs:
 
       - name: Run PHPUnit suites
         run: composer test
+
+  postgres:
+    runs-on: ubuntu-latest
+    name: PostgreSQL embedded RLS
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: flow
+          POSTGRES_PASSWORD: flow
+          POSTGRES_DB: flow_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U flow -d flow_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP 8.5
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: mbstring, openssl, pdo, pdo_sqlite, pdo_pgsql, pgsql, tokenizer, xml, ctype, json, intl, pcntl
+          coverage: none
+          tools: composer:v2
+
+      - name: Install dependencies
+        run: composer update --prefer-dist --no-interaction --no-progress
+
+      - name: Create application role
+        env:
+          PGPASSWORD: flow
+        run: |
+          psql -h 127.0.0.1 -U flow -d flow_test -c "CREATE ROLE flow_app LOGIN PASSWORD 'flow_app' NOSUPERUSER NOBYPASSRLS;"
+          psql -h 127.0.0.1 -U flow -d flow_test -c "GRANT CONNECT ON DATABASE flow_test TO flow_app;"
+          psql -h 127.0.0.1 -U flow -d flow_test -c "GRANT CREATE, USAGE ON SCHEMA public TO flow_app;"
+          psql -h 127.0.0.1 -U flow -d flow_test -c "ALTER SCHEMA public OWNER TO flow_app;"
+          psql -h 127.0.0.1 -U flow -d flow_test -c "CREATE ROLE flow_system LOGIN PASSWORD 'flow_system' NOSUPERUSER BYPASSRLS;"
+          psql -h 127.0.0.1 -U flow -d flow_test -c "GRANT CONNECT ON DATABASE flow_test TO flow_system;"
+          psql -h 127.0.0.1 -U flow -d flow_test -c "GRANT USAGE ON SCHEMA public TO flow_system;"
+
+      - name: Run Flow embedded RLS test
+        env:
+          LARAVEL_FLOW_PGSQL: '1'
+        run: vendor/bin/phpunit tests/Unit/Embedded/EmbeddedPostgresRlsTest.php

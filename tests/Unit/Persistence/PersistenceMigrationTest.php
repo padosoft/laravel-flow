@@ -430,6 +430,59 @@ final class PersistenceMigrationTest extends PersistenceTestCase
         $this->assertFalse(Schema::hasColumn('flow_runs', 'definition_checksum'));
     }
 
+    public function test_embedded_idempotency_down_is_safe_when_up_changed_nothing(): void
+    {
+        $this->migrateFlowTables();
+        $migration = require __DIR__.'/../../../database/migrations/2026_12_30_000002_embedded_idempotency_per_tenant.php';
+
+        $migration->down();
+
+        $this->assertTrue(Schema::hasTable('flow_runs'));
+    }
+
+    public function test_embedded_column_migration_down_keeps_a_preexisting_tenant_column(): void
+    {
+        $this->migrateFlowTables();
+        $migration = require __DIR__.'/../../../database/migrations/2026_12_30_000001_add_embedded_mode_columns.php';
+        $migration->down();
+
+        Schema::table('flow_runs', function (Blueprint $table): void {
+            $table->string('org_id')->nullable();
+        });
+
+        $migration->up();
+        $migration->down();
+
+        $this->assertTrue(Schema::hasColumn('flow_runs', 'org_id'));
+    }
+
+    public function test_standard_migrations_keep_global_idempotency_uniqueness(): void
+    {
+        $this->migrateFlowTables();
+
+        $this->assertTrue(Schema::hasColumn('flow_runs', 'org_id'));
+
+        DB::table('flow_runs')->insert([
+            'id' => '00000000-0000-4000-8000-000000000201',
+            'definition_name' => 'owned.idempotency',
+            'dry_run' => false,
+            'status' => 'succeeded',
+            'idempotency_key' => 'same-key',
+            'org_id' => 'org-a',
+        ]);
+
+        $this->expectException(QueryException::class);
+
+        DB::table('flow_runs')->insert([
+            'id' => '00000000-0000-4000-8000-000000000202',
+            'definition_name' => 'owned.idempotency',
+            'dry_run' => false,
+            'status' => 'succeeded',
+            'idempotency_key' => 'same-key',
+            'org_id' => 'org-b',
+        ]);
+    }
+
     public function test_approval_and_webhook_tables_cascade_when_run_is_deleted(): void
     {
         $this->migrateFlowTables();

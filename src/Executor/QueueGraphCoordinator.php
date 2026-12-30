@@ -12,6 +12,7 @@ use Illuminate\Database\ConnectionResolverInterface;
 use Padosoft\LaravelFlow\Broadcasting\GraphProgressBroadcaster;
 use Padosoft\LaravelFlow\Contracts\BranchAwareRunNodeRepository;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
+use Padosoft\LaravelFlow\Contracts\LockableFlowStore;
 use Padosoft\LaravelFlow\Exceptions\FlowLimitExceededException;
 use Padosoft\LaravelFlow\Executor\Jobs\CoordinatorJob;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
@@ -85,7 +86,7 @@ final class QueueGraphCoordinator
         $startedAt = ($this->clock)();
         $sequenceOf = array_flip($graph->topologicalOrder());
 
-        $this->connection()->transaction(function () use ($graph, $runId, $definitionName, $input, $options, $startedAt, $sequenceOf, $executionContext, $pin, $rootRunId, $seededNodes): void {
+        $this->storeTransaction(function () use ($graph, $runId, $definitionName, $input, $options, $startedAt, $sequenceOf, $executionContext, $pin, $rootRunId, $seededNodes): void {
             $attributes = [
                 'id' => $runId,
                 'definition_name' => $definitionName,
@@ -173,10 +174,12 @@ final class QueueGraphCoordinator
         $maxFanOut = null;
         $rootRunId = null;
 
-        $this->connection()->transaction(function () use ($runId, $graph, $sequenceOf, &$claimed, &$allTerminal, &$settled, &$finalized, &$compensationClaimed, &$settledTransitions, &$maxFanOut, &$rootRunId): void {
+        $this->storeTransaction(function () use ($runId, $graph, $sequenceOf, &$claimed, &$allTerminal, &$settled, &$finalized, &$compensationClaimed, &$settledTransitions, &$maxFanOut, &$rootRunId): void {
             // Serialize advancement: two coordinators for the same run cannot
-            // interleave readiness resolution + claiming.
-            $runRow = $this->connection()->table('flow_runs')->where('id', $runId)->lockForUpdate()->first();
+            // interleave readiness resolution + claiming. The lock is taken
+            // through the store so it lands on the store connection (and on
+            // the host table when the store is not Eloquent `flow_runs`).
+            $runRow = $this->lockRun($runId);
 
             // Limits come from the run row (written at start), never from
             // options held in memory: every coordinator pass sees the same budget.
@@ -816,7 +819,28 @@ final class QueueGraphCoordinator
 
     private function connection(): ConnectionInterface
     {
-        return $this->connections->connection($this->connectionName);
+        $name = $this->store instanceof LockableFlowStore
+            ? $this->store->connectionName()
+            : $this->connectionName;
+
+        return $this->connections->connection($name);
+    }
+
+    /**
+     * @param  callable(): mixed  $callback
+     */
+    private function storeTransaction(callable $callback): mixed
+    {
+        return $this->store->transaction($callback);
+    }
+
+    private function lockRun(string $runId): ?object
+    {
+        if ($this->store instanceof LockableFlowStore) {
+            return $this->store->lockRunForUpdate($runId);
+        }
+
+        return $this->connection()->table('flow_runs')->where('id', $runId)->lockForUpdate()->first();
     }
 
     private function generateId(): string

@@ -27,7 +27,7 @@ The package auto-discovers `Padosoft\LaravelFlow\LaravelFlowServiceProvider` and
    php artisan migrate
    ```
 
-3. Keep persistence disabled until you want durable telemetry.
+3. Keep persistence disabled until you want durable telemetry. Leave `persistence.mode` at `owned` unless the host implements the embedded-mode contracts. Embedded mode on the Flow tables also publishes `laravel-flow-embedded-migrations`. The standard migrations tag keeps the global unique on `idempotency_key`.
 
    ```php
    'persistence' => [

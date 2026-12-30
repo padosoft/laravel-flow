@@ -31,6 +31,7 @@ use Padosoft\LaravelFlow\FlowRun;
  * @method static string|null waitForRun(string $runId, int $timeoutMs, int $pollMs = 200)
  * @method static FlowRun resume(string $token, array<string, mixed> $payload = [], array<string, mixed> $actor = [])
  * @method static FlowRun reject(string $token, array<string, mixed> $payload = [], array<string, mixed> $actor = [])
+ * @method static FlowRun resumeFromHostGate(string $runId, string $nodeId, array<string, mixed> $payload = [], bool $approved = true)
  * @method static FlowRun resumeByHash(string $tokenHash, array<string, mixed> $payload = [], array<string, mixed> $actor = [])
  * @method static FlowRun rejectByHash(string $tokenHash, array<string, mixed> $payload = [], array<string, mixed> $actor = [])
  * @method static bool redeliverWebhook(int $outboxId)

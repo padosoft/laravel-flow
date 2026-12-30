@@ -17,6 +17,7 @@ use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\Log;
 use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
+use Padosoft\LaravelFlow\Embedded\JobTenant;
 use Padosoft\LaravelFlow\Executor\NodeExecutor;
 use Padosoft\LaravelFlow\Executor\NodeRouting;
 use Padosoft\LaravelFlow\Executor\RunScope;
@@ -73,6 +74,8 @@ final class NodeJob implements ShouldQueueAfterCommit
         public bool $ownQueue = false,
         public ?int $maxFanOut = null,
         public ?string $rootRunId = null,
+        public ?string $domainId = null,
+        public ?string $tenantId = null,
     ) {
         if ($queue !== null) {
             $this->onQueue($queue);
@@ -84,6 +87,7 @@ final class NodeJob implements ShouldQueueAfterCommit
         // Restore the host context (tenant) BEFORE resolving the store or
         // reading the node row: both live in the context's database.
         $context->restore($this->executionContext, function () use ($container): void {
+            JobTenant::activate($container, $this->executionContext, $this->tenantId);
             $this->process(
                 $container->make(NodeExecutor::class),
                 $container->make(FlowStore::class),

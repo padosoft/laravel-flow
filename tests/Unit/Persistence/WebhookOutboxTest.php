@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Padosoft\LaravelFlow\Tests\Unit\Persistence;
 
+use DateTimeImmutable;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Padosoft\LaravelFlow\Exceptions\ApprovalPersistenceException;
 use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
 use Padosoft\LaravelFlow\Exceptions\PersistenceUnavailableException;
@@ -248,6 +251,31 @@ final class WebhookOutboxTest extends PersistenceTestCase
 
         $this->expectException(PersistenceUnavailableException::class);
         $engine->redeliverWebhook(1);
+    }
+
+    public function test_owned_completion_records_a_delivery_that_finishes_after_the_lease_expires(): void
+    {
+        $this->migrateFlowTables();
+        $this->assertTrue(Schema::hasColumn('flow_webhook_outbox', 'lease_epoch'));
+
+        $repository = $this->app->make(EloquentWebhookOutboxRepository::class);
+        $repository->createPending('flow.completed', null, null, ['ok' => true]);
+
+        $claimed = $repository->claimNextPending(new DateTimeImmutable);
+        $this->assertNotNull($claimed);
+
+        DB::table('flow_webhook_outbox')->where('id', $claimed->id)->update([
+            'available_at' => (new DateTimeImmutable('-1 minute'))->format('Y-m-d H:i:s'),
+        ]);
+
+        $repository->markDeliveryResult(
+            $claimed,
+            EloquentWebhookOutboxRepository::STATUS_DELIVERED,
+            (int) $claimed->attempts,
+            new DateTimeImmutable,
+        );
+
+        $this->assertSame('delivered', DB::table('flow_webhook_outbox')->where('id', $claimed->id)->value('status'));
     }
 
     public function test_persistence_unavailable_exception_hierarchy_stays_backward_compatible(): void

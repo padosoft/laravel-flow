@@ -177,6 +177,25 @@ final class ServiceProviderTest extends TestCase
             realpath($packageRoot.'/database/migrations/2026_12_12_000003_create_flow_run_daily_stats_table.php'),
             $migrationSources,
         );
+        $this->assertContains(
+            realpath($packageRoot.'/database/migrations/2026_12_30_000001_add_embedded_mode_columns.php'),
+            $migrationSources,
+        );
+        $this->assertNotContains(
+            realpath($packageRoot.'/database/migrations/2026_12_30_000002_embedded_idempotency_per_tenant.php'),
+            $migrationSources,
+        );
+
+        $embeddedPublishes = ServiceProvider::pathsToPublish(
+            LaravelFlowServiceProvider::class,
+            'laravel-flow-embedded-migrations',
+        );
+        $embeddedSources = array_map('realpath', array_keys($embeddedPublishes));
+
+        $this->assertContains(
+            realpath($packageRoot.'/database/migrations/2026_12_30_000002_embedded_idempotency_per_tenant.php'),
+            $embeddedSources,
+        );
     }
 
     public function test_deliver_webhook_outbox_command_is_registered(): void

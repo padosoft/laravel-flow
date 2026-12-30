@@ -13,6 +13,7 @@ use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Database\ConnectionResolverInterface;
 use Illuminate\Support\Facades\Date;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\ServiceProvider;
 use InvalidArgumentException;
 use Padosoft\LaravelFlow\Approval\AllowTokenHolderApproverResolver;
@@ -30,6 +31,7 @@ use Padosoft\LaravelFlow\Console\ReplayFlowRunCommand;
 use Padosoft\LaravelFlow\Console\ResumeDueTimersCommand;
 use Padosoft\LaravelFlow\Console\TaintCommand;
 use Padosoft\LaravelFlow\Context\NullContextResolver;
+use Padosoft\LaravelFlow\Contracts\ApprovalGateResolver;
 use Padosoft\LaravelFlow\Contracts\ApprovalRepository;
 use Padosoft\LaravelFlow\Contracts\ApproverResolver;
 use Padosoft\LaravelFlow\Contracts\AuditRepository;
@@ -39,13 +41,22 @@ use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\NodeCacheRepository;
 use Padosoft\LaravelFlow\Contracts\NodeChildRepository;
+use Padosoft\LaravelFlow\Contracts\OutboxRepository;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Contracts\RunNodeRepository;
 use Padosoft\LaravelFlow\Contracts\RunRepository;
+use Padosoft\LaravelFlow\Contracts\TenantStamp;
 use Padosoft\LaravelFlow\Dashboard\Authorization\DashboardActionAuthorizer;
 use Padosoft\LaravelFlow\Dashboard\Authorization\DenyAllAuthorizer;
 use Padosoft\LaravelFlow\Dashboard\FlowDashboardReadModel;
+use Padosoft\LaravelFlow\Embedded\ArrayTenantStamp;
+use Padosoft\LaravelFlow\Embedded\EmbeddedMode;
+use Padosoft\LaravelFlow\Embedded\HostDelegatingApprovalRepository;
+use Padosoft\LaravelFlow\Embedded\MapApprovalGateResolver;
+use Padosoft\LaravelFlow\Embedded\NullTenantStamp;
+use Padosoft\LaravelFlow\Embedded\TenantColumnGuard;
 use Padosoft\LaravelFlow\Exceptions\FlowInputException;
+use Padosoft\LaravelFlow\Exceptions\PersistenceUnavailableException;
 use Padosoft\LaravelFlow\Executor\Attributes\Retry;
 use Padosoft\LaravelFlow\Executor\ChildFlowRunner;
 use Padosoft\LaravelFlow\Executor\GraphApprovalCoordinator;
@@ -168,9 +179,14 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             /** @var string|null $connection */
             $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
 
+            $systemConnection = $app->make(ConfigRepository::class)->get('laravel-flow.embedded.system_connection');
+
             return new EloquentFlowStore(
                 connection: $connection,
                 redactor: $app->make(ExecutionScopedPayloadRedactor::class),
+                reentrant: EmbeddedMode::isEmbedded($app->make(ConfigRepository::class)),
+                tenant: $app->make(TenantStamp::class),
+                systemConnection: is_string($systemConnection) && $systemConnection !== '' ? $systemConnection : null,
             );
         });
 
@@ -192,12 +208,16 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         $this->app->singleton(EloquentWebhookOutboxRepository::class, function (Container $app): EloquentWebhookOutboxRepository {
             /** @var string|null $connection */
             $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
+            $embedded = EmbeddedMode::isEmbedded($app->make(ConfigRepository::class));
 
             return new EloquentWebhookOutboxRepository(
                 connection: $connection,
                 redactor: $app->make(ExecutionScopedPayloadRedactor::class),
+                tenant: $app->make(TenantStamp::class),
+                embedded: $embedded,
             );
         });
+        $this->app->singleton(OutboxRepository::class, fn (Container $app): OutboxRepository => $app->make(EloquentWebhookOutboxRepository::class));
         $this->app->singleton(WebhookDeliveryClient::class, function (Container $app): WebhookDeliveryClient {
             /** @var mixed $secret */
             $secret = $app->make(ConfigRepository::class)->get('laravel-flow.webhook.secret');
@@ -210,6 +230,10 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             );
         });
         $this->app->bind(ApprovalRepository::class, function (Container $app): ApprovalRepository {
+            if (EmbeddedMode::isEmbedded($app->make(ConfigRepository::class))) {
+                return new HostDelegatingApprovalRepository;
+            }
+
             /** @var string|null $connection */
             $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
 
@@ -217,6 +241,32 @@ final class LaravelFlowServiceProvider extends ServiceProvider
                 connection: $connection,
                 redactor: $app->make(ExecutionScopedPayloadRedactor::class),
             );
+        });
+        $this->app->singleton(TenantStamp::class, function (Container $app): TenantStamp {
+            if (! EmbeddedMode::isEmbedded($app->make(ConfigRepository::class))) {
+                return new NullTenantStamp;
+            }
+
+            return new ArrayTenantStamp(EmbeddedMode::tenantKey($app->make(ConfigRepository::class)));
+        });
+        $this->app->bind(ApprovalGateResolver::class, function (Container $app): ApprovalGateResolver {
+            $configured = $app->make(ConfigRepository::class)->get('laravel-flow.approval.gate_resolver');
+
+            if (is_string($configured) && $configured !== '') {
+                $resolver = $app->make($configured);
+
+                if (! $resolver instanceof ApprovalGateResolver) {
+                    throw new InvalidArgumentException(sprintf(
+                        'laravel-flow.approval.gate_resolver [%s] must implement %s.',
+                        $configured,
+                        ApprovalGateResolver::class,
+                    ));
+                }
+
+                return $resolver;
+            }
+
+            return new MapApprovalGateResolver([]);
         });
         $this->app->singleton(ApprovalTokenManager::class, function (Container $app): ApprovalTokenManager {
             /** @var mixed $ttlMinutes */
@@ -597,7 +647,13 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             __DIR__.'/../database/migrations/2026_12_12_000001_add_v3_columns_to_flow_runs.php' => $this->app->databasePath('migrations/2026_12_12_000001_add_v3_columns_to_flow_runs.php'),
             __DIR__.'/../database/migrations/2026_12_12_000002_add_approvers_to_flow_approvals.php' => $this->app->databasePath('migrations/2026_12_12_000002_add_approvers_to_flow_approvals.php'),
             __DIR__.'/../database/migrations/2026_12_12_000003_create_flow_run_daily_stats_table.php' => $this->app->databasePath('migrations/2026_12_12_000003_create_flow_run_daily_stats_table.php'),
+            __DIR__.'/../database/migrations/2026_12_30_000001_add_embedded_mode_columns.php' => $this->app->databasePath('migrations/2026_12_30_000001_add_embedded_mode_columns.php'),
         ], 'laravel-flow-migrations');
+
+        $this->publishesMigrations([
+            __DIR__.'/../database/migrations/2026_12_30_000001_add_embedded_mode_columns.php' => $this->app->databasePath('migrations/2026_12_30_000001_add_embedded_mode_columns.php'),
+            __DIR__.'/../database/migrations/2026_12_30_000002_embedded_idempotency_per_tenant.php' => $this->app->databasePath('migrations/2026_12_30_000002_embedded_idempotency_per_tenant.php'),
+        ], 'laravel-flow-embedded-migrations');
 
         $this->commands([
             ApproveFlowCommand::class,
@@ -612,6 +668,38 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             TaintCommand::class,
             ResumeDueTimersCommand::class,
         ]);
+
+        $this->app->booted(function (): void {
+            $this->assertEmbeddedTenantColumn();
+        });
+    }
+
+    private function assertEmbeddedTenantColumn(): void
+    {
+        $config = $this->app->make(ConfigRepository::class);
+
+        if (! EmbeddedMode::isEmbedded($config) || ! (bool) $config->get('laravel-flow.persistence.enabled', false)) {
+            return;
+        }
+
+        $connection = $config->get('laravel-flow.default_storage');
+        $connection = is_string($connection) && $connection !== '' ? $connection : null;
+        $tenantKey = EmbeddedMode::tenantKey($config);
+
+        try {
+            $schema = Schema::connection($connection);
+
+            if (! $schema->hasTable('flow_runs')) {
+                return;
+            }
+
+            TenantColumnGuard::require(true, $schema->hasColumn('flow_runs', $tenantKey), 'flow_runs', $tenantKey);
+        } catch (PersistenceUnavailableException $e) {
+            throw $e;
+        } catch (Throwable) {
+            // The connection is not ready yet (fresh install, missing driver).
+            // The first embedded query raises the same explicit error.
+        }
     }
 
     private function discoverNodes(NodeRegistry $registry, Container $app): void

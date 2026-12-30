@@ -12,6 +12,7 @@ use Padosoft\LaravelFlow\Contracts\OutboxRepository;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Contracts\TenantStamp;
 use Padosoft\LaravelFlow\Embedded\NullTenantStamp;
+use Padosoft\LaravelFlow\Embedded\TenantColumnGuard;
 use Padosoft\LaravelFlow\Models\FlowWebhookOutboxRecord;
 
 /**
@@ -66,7 +67,9 @@ final class EloquentWebhookOutboxRepository implements OutboxRepository
             $row['lease_epoch'] = 0;
         }
 
-        if ($this->embedded && $this->tenantColumnExists() && $this->tenant->tenantId() !== null) {
+        TenantColumnGuard::require($this->embedded, $this->tenantColumnExists(), 'flow_webhook_outbox', $this->tenant->tenantKey());
+
+        if ($this->embedded && $this->tenant->tenantId() !== null) {
             $row[$this->tenant->tenantKey()] = $this->tenant->tenantId();
         }
 
@@ -111,7 +114,7 @@ final class EloquentWebhookOutboxRepository implements OutboxRepository
             'updated_at' => $this->newModel()->freshTimestamp(),
         ];
 
-        if ($this->leaseEpochColumnExists()) {
+        if ($this->fencingEnabled()) {
             $claim['lease_epoch'] = $nextEpoch;
             $claim['lease_owner'] = $leaseOwner;
         }
@@ -132,7 +135,7 @@ final class EloquentWebhookOutboxRepository implements OutboxRepository
                 });
             });
 
-        if ($this->leaseEpochColumnExists()) {
+        if ($this->fencingEnabled()) {
             $claimQuery->where(function (Builder $query) use ($candidate): void {
                 $query->where('lease_epoch', $candidate->lease_epoch ?? 0)
                     ->orWhereNull('lease_epoch');
@@ -191,11 +194,10 @@ final class EloquentWebhookOutboxRepository implements OutboxRepository
             ->where('status', self::STATUS_DELIVERING)
             ->where('attempts', $attempts);
 
-        // Fencing: a completion is accepted only when epoch, possession and
-        // lease expiry still match the claim. Owned mode keeps the 3.1
-        // attempts compare; when the additive columns exist the epoch and
-        // owner are checked as well. Embedded mode always requires them.
-        if ($this->leaseEpochColumnExists()) {
+        // Fencing is embedded-only. Owned mode keeps the 3.1 attempts compare
+        // even when the additive lease columns exist, so a delivery that
+        // finishes after the lease expires is still recorded.
+        if ($this->fencingEnabled()) {
             $query->where('lease_epoch', (int) ($record->lease_epoch ?? 0));
 
             if (is_string($record->lease_owner ?? null) && $record->lease_owner !== '') {
@@ -267,6 +269,11 @@ final class EloquentWebhookOutboxRepository implements OutboxRepository
     private function newModel(): FlowWebhookOutboxRecord
     {
         return (new FlowWebhookOutboxRecord)->setConnection($this->connection);
+    }
+
+    private function fencingEnabled(): bool
+    {
+        return $this->embedded && $this->leaseEpochColumnExists();
     }
 
     private function leaseEpochColumnExists(): bool

@@ -10,36 +10,18 @@ return new class extends Migration
 {
     public function up(): void
     {
-        if (Schema::hasTable('flow_runs') && ! Schema::hasColumn('flow_runs', 'org_id')) {
-            Schema::table('flow_runs', function (Blueprint $table): void {
-                $table->string('org_id')->nullable()->index();
-            });
-        }
+        $tenantKey = $this->tenantKey();
 
-        if (Schema::hasTable('flow_run_nodes') && ! Schema::hasColumn('flow_run_nodes', 'org_id')) {
-            Schema::table('flow_run_nodes', function (Blueprint $table): void {
-                $table->string('org_id')->nullable()->index();
-            });
-        }
-
-        if (Schema::hasTable('flow_audit') && ! Schema::hasColumn('flow_audit', 'org_id')) {
-            Schema::table('flow_audit', function (Blueprint $table): void {
-                $table->string('org_id')->nullable()->index();
-            });
-        }
-
-        if (Schema::hasTable('flow_approvals') && ! Schema::hasColumn('flow_approvals', 'org_id')) {
-            Schema::table('flow_approvals', function (Blueprint $table): void {
-                $table->string('org_id')->nullable()->index();
-            });
+        foreach (['flow_runs', 'flow_run_nodes', 'flow_audit', 'flow_approvals', 'flow_webhook_outbox'] as $tableName) {
+            if (Schema::hasTable($tableName) && ! Schema::hasColumn($tableName, $tenantKey)) {
+                Schema::table($tableName, function (Blueprint $table) use ($tenantKey): void {
+                    $table->string($tenantKey)->nullable()->index();
+                });
+            }
         }
 
         if (Schema::hasTable('flow_webhook_outbox')) {
             Schema::table('flow_webhook_outbox', function (Blueprint $table): void {
-                if (! Schema::hasColumn('flow_webhook_outbox', 'org_id')) {
-                    $table->string('org_id')->nullable()->index();
-                }
-
                 if (! Schema::hasColumn('flow_webhook_outbox', 'lease_epoch')) {
                     $table->unsignedInteger('lease_epoch')->nullable()->default(0);
                 }
@@ -53,15 +35,17 @@ return new class extends Migration
 
     public function down(): void
     {
+        $tenantKey = $this->tenantKey();
+
         if (Schema::hasTable('flow_webhook_outbox')) {
-            Schema::table('flow_webhook_outbox', function (Blueprint $table): void {
-                if (Schema::hasColumn('flow_webhook_outbox', 'org_id')) {
-                    $table->dropIndex(['org_id']);
+            Schema::table('flow_webhook_outbox', function (Blueprint $table) use ($tenantKey): void {
+                if (Schema::hasColumn('flow_webhook_outbox', $tenantKey)) {
+                    $table->dropIndex([$tenantKey]);
                 }
 
                 $drop = [];
 
-                foreach (['lease_owner', 'lease_epoch', 'org_id'] as $column) {
+                foreach (['lease_owner', 'lease_epoch', $tenantKey] as $column) {
                     if (Schema::hasColumn('flow_webhook_outbox', $column)) {
                         $drop[] = $column;
                     }
@@ -74,12 +58,27 @@ return new class extends Migration
         }
 
         foreach (['flow_approvals', 'flow_audit', 'flow_run_nodes', 'flow_runs'] as $tableName) {
-            if (Schema::hasTable($tableName) && Schema::hasColumn($tableName, 'org_id')) {
-                Schema::table($tableName, function (Blueprint $table): void {
-                    $table->dropIndex(['org_id']);
-                    $table->dropColumn('org_id');
+            if (Schema::hasTable($tableName) && Schema::hasColumn($tableName, $tenantKey)) {
+                Schema::table($tableName, function (Blueprint $table) use ($tenantKey): void {
+                    $table->dropIndex([$tenantKey]);
+                    $table->dropColumn($tenantKey);
                 });
             }
         }
+    }
+
+    private function tenantKey(): string
+    {
+        try {
+            $configured = config('laravel-flow.persistence.tenant_key', 'org_id');
+        } catch (Throwable) {
+            return 'org_id';
+        }
+
+        if (is_string($configured) && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $configured) === 1) {
+            return $configured;
+        }
+
+        return 'org_id';
     }
 };

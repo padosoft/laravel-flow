@@ -18,6 +18,7 @@ use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Database\QueryException;
 use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Sleep;
 use InvalidArgumentException;
 use JsonException;
@@ -65,6 +66,7 @@ use Padosoft\LaravelFlow\Jobs\RunFlowJob;
 use Padosoft\LaravelFlow\Models\FlowApprovalRecord;
 use Padosoft\LaravelFlow\Models\FlowRunNodeRecord;
 use Padosoft\LaravelFlow\Models\FlowRunRecord;
+use Padosoft\LaravelFlow\Node\DeclaresExternalEffects;
 use Padosoft\LaravelFlow\Node\NodeRegistry;
 use Padosoft\LaravelFlow\Node\ProducesRunResponse;
 use Padosoft\LaravelFlow\Persistence\ErrorMessageRedactor;
@@ -1471,13 +1473,23 @@ class FlowEngine
             }
 
             if ($this->isEmbedded() && $store instanceof FlowStore) {
-                $result = $store->transaction(function () use ($step, $context, $store, $run, $sequence, $stepStartedAt, $redactor): FlowStepResult {
-                    $result = $this->executeStep($step, $context);
-                    $finishedAt = $this->now();
-                    $this->persistStepFinished($store, $run, $step, $sequence, $context, $result, $stepStartedAt, $finishedAt, $redactor);
+                $external = $this->stepDeclaresExternalEffects($step);
 
-                    return $result;
-                });
+                if ($external) {
+                    $this->assertNoOpenStoreTransaction($store);
+                    $result = $this->executeStep($step, $context);
+                    $store->transaction(function () use ($step, $context, $store, $run, $sequence, $stepStartedAt, $redactor, $result): void {
+                        $this->persistStepFinished($store, $run, $step, $sequence, $context, $result, $stepStartedAt, $this->now(), $redactor);
+                    });
+                } else {
+                    $result = $store->transaction(function () use ($step, $context, $store, $run, $sequence, $stepStartedAt, $redactor): FlowStepResult {
+                        $result = $this->executeStep($step, $context);
+                        $finishedAt = $this->now();
+                        $this->persistStepFinished($store, $run, $step, $sequence, $context, $result, $stepStartedAt, $finishedAt, $redactor);
+
+                        return $result;
+                    });
+                }
 
                 if (! $result instanceof FlowStepResult) {
                     throw new FlowExecutionException('Embedded step execution did not return a step result.');
@@ -3156,6 +3168,27 @@ class FlowEngine
         }
 
         return null;
+    }
+
+    private function stepDeclaresExternalEffects(FlowStep $step): bool
+    {
+        try {
+            $handler = $this->container->make($step->handlerFqcn);
+        } catch (Throwable) {
+            return false;
+        }
+
+        return $handler instanceof DeclaresExternalEffects;
+    }
+
+    private function assertNoOpenStoreTransaction(FlowStore $store): void
+    {
+        $name = $store instanceof LockableFlowStore ? $store->connectionName() : null;
+        $level = DB::connection($name)->transactionLevel();
+
+        if ($level > 0) {
+            throw new FlowExecutionException('A step that declares external effects cannot run while the host transaction is open. Close the host transaction, call the step, then reopen.');
+        }
     }
 
     private function executeStep(FlowStep $step, FlowContext $context): FlowStepResult

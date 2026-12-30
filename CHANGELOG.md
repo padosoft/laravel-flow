@@ -14,16 +14,16 @@ Additive embedded mode. The owned Eloquent store remains the default and keeps t
 
 - **`laravel-flow.persistence.mode`**: `owned` (default) or `embedded`. Embedded mode is opt-in.
 - **Reentrant `FlowStore::transaction()`** on the Eloquent store when mode is `embedded`: an already-open transaction on the store connection is joined and not committed.
-- **Same-commit node writes**: in embedded mode a local node handler and the node row share one store transaction. A handler that implements `Node\DeclaresExternalEffects` runs outside that transaction (close, call, reopen, apply).
+- **Same-commit node writes**: in embedded mode a local node handler and the node row share one store transaction. Retry backoff and inline timer sleep run outside that transaction. A handler that implements `Node\DeclaresExternalEffects` runs with no open store transaction; Flow then reopens and writes the node row. If the handler also implements `Node\AppliesExternalResult`, `apply()` runs in that reopened transaction. An already-open host transaction refuses the external call.
 - **Host contracts**: `LockableFlowStore`, `OutboxRepository`, `HostApprovalGate`, `ApprovalGateResolver`, `TenantStamp`. `flow.approval` in embedded mode calls the host gate and pauses on the returned id. `FlowEngine::resumeFromHostGate()` resumes inside the host decision transaction.
-- **Outbox fencing**: additive nullable `lease_epoch` and `lease_owner` on `flow_webhook_outbox`. Claim increments the epoch; completion requires matching epoch, owner, and lease expiry.
-- **Tenant stamp**: configurable `persistence.tenant_key` (default `org_id`) written on Flow rows in embedded mode. Jobs carry run id, domain id, and tenant. Idempotency is unique per tenant after the embedded-only migration.
+- **Outbox fencing**: additive nullable `lease_epoch` and `lease_owner` on `flow_webhook_outbox`. Fencing applies only in embedded mode. Owned mode keeps the 3.1 `attempts` compare even when those columns exist.
+- **Tenant stamp**: configurable `persistence.tenant_key` (default `org_id`) written on Flow rows in embedded mode. A missing tenant column raises `PersistenceUnavailableException`. Jobs carry run id, domain id, and tenant. Idempotency is unique per tenant only after `laravel-flow-embedded-migrations`.
 - Coordinator and timer locks go through `LockableFlowStore` on the store connection.
 - Host guide: [`docs/EMBEDDED_MODE.md`](docs/EMBEDDED_MODE.md).
 
 ### Upgrade
 
-No action is required for hosts that stay on the owned store. Publish the additive `org_id` / lease columns only if you opt into embedded mode on the Flow tables.
+No action is required for hosts that stay on the owned store. `vendor:publish --tag=laravel-flow-migrations` does not publish `2026_12_30_000002_embedded_idempotency_per_tenant`, so the global unique on `idempotency_key` stays. Publish `--tag=laravel-flow-embedded-migrations` only when embedded mode uses the Flow tables.
 
 ## [3.1.0] — 2026-12-20
 

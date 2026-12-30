@@ -4,76 +4,175 @@ declare(strict_types=1);
 
 namespace Padosoft\LaravelFlow\Tests\Unit\Embedded;
 
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
-use Padosoft\LaravelFlow\Tests\TestCase;
-use PDO;
+use Illuminate\Support\Facades\Schema;
+use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
+use Padosoft\LaravelFlow\Contracts\FlowStore;
+use Padosoft\LaravelFlow\Contracts\TenantStamp;
+use Padosoft\LaravelFlow\Embedded\ArrayTenantStamp;
+use Padosoft\LaravelFlow\Executor\State\RunState;
+use Padosoft\LaravelFlow\FlowEngine;
+use Padosoft\LaravelFlow\Graph\GraphDefinition;
+use Padosoft\LaravelFlow\Graph\GraphNode;
+use Padosoft\LaravelFlow\Models\FlowRunRecord;
+use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\DomainWriteNode;
+use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\HostContextResolver;
+use Padosoft\LaravelFlow\Tests\Unit\Persistence\PersistenceTestCase;
 use PDOException;
 
 /**
- * Optional PostgreSQL row-security check. Skips when the local CI image has
- * no reachable PostgreSQL with the flow_test database.
+ * Flow engine on PostgreSQL with row security. Skips unless
+ * LARAVEL_FLOW_PGSQL=1 and the flow_test database is reachable.
  */
-final class EmbeddedPostgresRlsTest extends TestCase
+final class EmbeddedPostgresRlsTest extends PersistenceTestCase
 {
+    private HostContextResolver $hostContext;
+
     protected function defineEnvironment($app): void
     {
         $app['config']->set('database.default', 'pgsql_flow');
         $app['config']->set('database.connections.pgsql_flow', [
             'driver' => 'pgsql',
-            'host' => '127.0.0.1',
-            'port' => '5432',
-            'database' => 'flow_test',
-            'username' => 'flow_app',
-            'password' => 'flow_app',
+            'host' => getenv('LARAVEL_FLOW_PGSQL_HOST') ?: '127.0.0.1',
+            'port' => getenv('LARAVEL_FLOW_PGSQL_PORT') ?: '5432',
+            'database' => getenv('LARAVEL_FLOW_PGSQL_DATABASE') ?: 'flow_test',
+            'username' => getenv('LARAVEL_FLOW_PGSQL_USERNAME') ?: 'flow_app',
+            'password' => getenv('LARAVEL_FLOW_PGSQL_PASSWORD') ?: 'flow_app',
             'charset' => 'utf8',
             'prefix' => '',
             'search_path' => 'public',
             'sslmode' => 'prefer',
         ]);
+        $app['config']->set('laravel-flow.persistence.enabled', true);
+        $app['config']->set('laravel-flow.persistence.mode', 'embedded');
+        $app['config']->set('laravel-flow.persistence.tenant_key', 'org_id');
+        $app['config']->set('laravel-flow.default_storage', 'pgsql_flow');
+        $app['config']->set('queue.default', 'sync');
+        $app['config']->set('laravel-flow.nodes.handlers', [DomainWriteNode::class]);
     }
 
-    public function test_row_security_hides_rows_without_matching_set_local(): void
+    protected function setUp(): void
     {
+        if (getenv('LARAVEL_FLOW_PGSQL') !== '1') {
+            $this->markTestSkipped('Set LARAVEL_FLOW_PGSQL=1 to run the PostgreSQL embedded RLS test.');
+        }
+
+        $this->resetPostgresSchema();
+
+        parent::setUp();
+
         try {
             DB::connection('pgsql_flow')->getPdo();
         } catch (PDOException $e) {
             $this->markTestSkipped('PostgreSQL flow_test is not available: '.$e->getMessage());
         }
 
-        $admin = new PDO('pgsql:host=127.0.0.1;port=5432;dbname=flow_test', 'flow', 'flow');
-        $admin->exec('DROP TABLE IF EXISTS host_rls_probe');
-        $admin->exec('CREATE TABLE host_rls_probe (id text primary key, org_id text not null, note text not null)');
-        $admin->exec('GRANT ALL ON TABLE host_rls_probe TO flow_app');
-        $admin->exec('ALTER TABLE host_rls_probe OWNER TO flow_app');
+        $this->dropRowSecurity();
+        $this->dropFlowTables();
+        $this->migrateFlowTables();
+        (require __DIR__.'/../../../database/migrations/2026_12_30_000002_embedded_idempotency_per_tenant.php')->up();
 
+        Schema::dropIfExists('host_processes');
+        Schema::create('host_processes', function (Blueprint $table): void {
+            $table->string('id')->primary();
+            $table->string('status');
+            $table->string('org_id');
+        });
+
+        DomainWriteNode::$invocations = 0;
+
+        $stamp = new ArrayTenantStamp('org_id');
+        $stamp->setTenantId('org-a');
+        $this->hostContext = new HostContextResolver($stamp);
+        $this->app->instance(TenantStamp::class, $stamp);
+        $this->app->instance(ExecutionContextResolver::class, $this->hostContext);
+        $this->app->forgetInstance(FlowStore::class);
+        $this->app->forgetInstance(FlowEngine::class);
+    }
+
+    protected function tearDown(): void
+    {
+        if (getenv('LARAVEL_FLOW_PGSQL') === '1') {
+            $this->dropRowSecurity();
+            Schema::dropIfExists('host_processes');
+        }
+
+        parent::tearDown();
+    }
+
+    public function test_flow_run_is_hidden_by_row_security_without_matching_tenant(): void
+    {
         $pdo = DB::connection('pgsql_flow')->getPdo();
-        $pdo->exec('ALTER TABLE host_rls_probe ENABLE ROW LEVEL SECURITY');
-        $pdo->exec('ALTER TABLE host_rls_probe FORCE ROW LEVEL SECURITY');
-        $pdo->exec("CREATE POLICY host_rls_probe_org ON host_rls_probe USING (org_id = current_setting('app.org_id', true))");
 
-        $pdo->beginTransaction();
-        $pdo->exec("SET LOCAL app.org_id = 'org-a'");
-        $pdo->exec("INSERT INTO host_rls_probe (id, org_id, note) VALUES ('1', 'org-a', 'visible')");
-        $pdo->commit();
+        foreach (['flow_runs', 'flow_run_nodes', 'host_processes'] as $table) {
+            $pdo->exec('ALTER TABLE '.$table.' ENABLE ROW LEVEL SECURITY');
+            $pdo->exec('ALTER TABLE '.$table.' FORCE ROW LEVEL SECURITY');
+            $pdo->exec('DROP POLICY IF EXISTS '.$table.'_org ON '.$table);
+            $pdo->exec("CREATE POLICY {$table}_org ON {$table} USING (org_id = current_setting('app.org_id', true))");
+        }
 
-        $pdo->beginTransaction();
-        $none = $pdo->query('SELECT count(*) FROM host_rls_probe')->fetchColumn();
-        $pdo->rollBack();
+        $graph = new GraphDefinition([new GraphNode('write', 'test.domain-write')], []);
 
-        $pdo->beginTransaction();
-        $pdo->exec("SET LOCAL app.org_id = 'org-b'");
-        $other = $pdo->query('SELECT count(*) FROM host_rls_probe')->fetchColumn();
-        $pdo->rollBack();
+        DB::connection('pgsql_flow')->transaction(function () use ($graph): void {
+            DB::connection('pgsql_flow')->statement("SET LOCAL app.org_id = 'org-a'");
+            $result = $this->app->make(FlowEngine::class)->runGraph($graph, []);
+            $this->assertSame(RunState::Succeeded, $result->state);
+        });
 
-        $pdo->beginTransaction();
-        $pdo->exec("SET LOCAL app.org_id = 'org-a'");
-        $own = $pdo->query('SELECT count(*) FROM host_rls_probe')->fetchColumn();
-        $pdo->rollBack();
+        $this->assertSame(1, DomainWriteNode::$invocations);
 
-        $this->assertSame(0, (int) $none);
-        $this->assertSame(0, (int) $other);
-        $this->assertSame(1, (int) $own);
+        $none = DB::connection('pgsql_flow')->transaction(function (): int {
+            return (int) FlowRunRecord::query()->count();
+        });
 
-        $pdo->exec('DROP TABLE IF EXISTS host_rls_probe');
+        $other = DB::connection('pgsql_flow')->transaction(function (): int {
+            DB::connection('pgsql_flow')->statement("SET LOCAL app.org_id = 'org-b'");
+
+            return (int) FlowRunRecord::query()->count();
+        });
+
+        $own = DB::connection('pgsql_flow')->transaction(function (): int {
+            DB::connection('pgsql_flow')->statement("SET LOCAL app.org_id = 'org-a'");
+
+            return (int) FlowRunRecord::query()->count();
+        });
+
+        $this->assertSame(0, $none);
+        $this->assertSame(0, $other);
+        $this->assertSame(1, $own);
+    }
+
+    private function resetPostgresSchema(): void
+    {
+        try {
+            $pdo = new \PDO(
+                sprintf(
+                    'pgsql:host=%s;port=%s;dbname=%s',
+                    getenv('LARAVEL_FLOW_PGSQL_HOST') ?: '127.0.0.1',
+                    getenv('LARAVEL_FLOW_PGSQL_PORT') ?: '5432',
+                    getenv('LARAVEL_FLOW_PGSQL_DATABASE') ?: 'flow_test',
+                ),
+                getenv('LARAVEL_FLOW_PGSQL_USERNAME') ?: 'flow_app',
+                getenv('LARAVEL_FLOW_PGSQL_PASSWORD') ?: 'flow_app',
+            );
+        } catch (PDOException $e) {
+            $this->markTestSkipped('PostgreSQL flow_test is not available: '.$e->getMessage());
+        }
+
+        $pdo->exec('DROP TABLE IF EXISTS host_processes, flow_webhook_outbox, flow_approvals, flow_audit, flow_run_nodes, flow_node_children, flow_node_cache, flow_run_daily_stats, flow_definitions, flow_runs CASCADE');
+    }
+
+    private function dropRowSecurity(): void
+    {
+        foreach (['flow_runs', 'flow_run_nodes', 'host_processes'] as $table) {
+            if (! Schema::connection('pgsql_flow')->hasTable($table)) {
+                continue;
+            }
+
+            DB::connection('pgsql_flow')->statement('DROP POLICY IF EXISTS '.$table.'_org ON '.$table);
+            DB::connection('pgsql_flow')->statement('ALTER TABLE '.$table.' NO FORCE ROW LEVEL SECURITY');
+            DB::connection('pgsql_flow')->statement('ALTER TABLE '.$table.' DISABLE ROW LEVEL SECURITY');
+        }
     }
 }

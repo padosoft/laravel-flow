@@ -8,8 +8,10 @@ use Padosoft\LaravelFlow\Contracts\ApprovalGateResolver;
 use Padosoft\LaravelFlow\Contracts\HostApprovalGate;
 use Padosoft\LaravelFlow\Contracts\LockableFlowStore;
 use Padosoft\LaravelFlow\Contracts\OutboxRepository;
+use Padosoft\LaravelFlow\Contracts\SystemRunLookup;
 use Padosoft\LaravelFlow\Contracts\TenantStamp;
 use Padosoft\LaravelFlow\FlowEngine;
+use Padosoft\LaravelFlow\Node\AppliesExternalResult;
 use Padosoft\LaravelFlow\Node\DeclaresExternalEffects;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
@@ -28,6 +30,8 @@ final class V32ApiContractTest extends TestCase
             ApprovalGateResolver::class,
             TenantStamp::class,
             DeclaresExternalEffects::class,
+            AppliesExternalResult::class,
+            SystemRunLookup::class,
         ] as $type) {
             $reflection = new ReflectionClass($type);
             $this->assertTrue($reflection->isInterface());

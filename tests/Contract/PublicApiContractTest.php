@@ -98,6 +98,8 @@ final class PublicApiContractTest extends TestCase
         yield 'ApprovalGateResolver contract (3.2)' => ['Padosoft\\LaravelFlow\\Contracts\\ApprovalGateResolver'];
         yield 'TenantStamp contract (3.2)' => ['Padosoft\\LaravelFlow\\Contracts\\TenantStamp'];
         yield 'DeclaresExternalEffects (3.2)' => ['Padosoft\\LaravelFlow\\Node\\DeclaresExternalEffects'];
+        yield 'AppliesExternalResult (3.2)' => ['Padosoft\\LaravelFlow\\Node\\AppliesExternalResult'];
+        yield 'SystemRunLookup contract (3.2)' => ['Padosoft\\LaravelFlow\\Contracts\\SystemRunLookup'];
 
         yield 'FlowDashboardReadModel' => ['Padosoft\\LaravelFlow\\Dashboard\\FlowDashboardReadModel'];
         yield 'DashboardActionAuthorizer' => ['Padosoft\\LaravelFlow\\Dashboard\\Authorization\\DashboardActionAuthorizer'];

@@ -43,9 +43,10 @@ Point `default_storage` at the same connection as the domain. Do not open Flow t
 1. Same connection as the domain.
 2. If the host already opened the transaction, Flow participates and does not commit.
 3. If no transaction is open, Flow opens and closes one on the store connection.
-4. A local node handler and the node row share one commit.
-5. A node that calls the network or a model implements `DeclaresExternalEffects`: close, call, reopen, apply.
-6. `restore()` must not hold a transaction across that external call.
+4. A local node handler and the node row share one commit. Retry backoff and inline timer sleep run outside that transaction.
+5. A node that calls the network or a model implements `DeclaresExternalEffects`. Flow calls it with no open store transaction, then reopens and writes the node row. `AppliesExternalResult::apply()` runs in that reopened transaction.
+6. An open host transaction refuses the external call.
+7. `restore()` must not hold a transaction across that external call.
 
 ## Pause and resume
 
@@ -57,11 +58,11 @@ Call this inside the host decision transaction. Flow does not write a second dec
 
 ## Outbox fencing
 
-When the Flow webhook relay stays in use, claim increments `lease_epoch` and records `lease_owner`. Completion is accepted only when epoch, owner, and lease expiry still match.
+When the Flow webhook relay stays in use in embedded mode, claim increments `lease_epoch` and records `lease_owner`. Completion is accepted only when epoch, owner, and lease expiry still match. Owned mode keeps the 3.1 `attempts` compare even when those columns exist.
 
 ## Tenant and idempotency
 
-Jobs carry `run_id`, domain id, and tenant. Re-running a job does not repeat a terminal node. On the Flow tables, idempotency is unique per tenant after the embedded-only migration.
+Jobs carry `run_id`, domain id, and tenant. Re-running a job does not repeat a terminal node. On the Flow tables, publish `laravel-flow-embedded-migrations` to add the tenant column and make idempotency unique per tenant. The standard migrations tag does not change global idempotency uniqueness. A missing tenant column raises an error.
 
 ## Dry-run, saga, AI
 

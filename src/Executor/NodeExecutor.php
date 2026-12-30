@@ -6,6 +6,8 @@ namespace Padosoft\LaravelFlow\Executor;
 
 use Closure;
 use DateTimeImmutable;
+use Illuminate\Database\ConnectionInterface;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Sleep;
 use Padosoft\LaravelFlow\ApprovalTokenManager;
@@ -13,6 +15,7 @@ use Padosoft\LaravelFlow\Broadcasting\GraphProgressBroadcaster;
 use Padosoft\LaravelFlow\Contracts\ApprovalGateResolver;
 use Padosoft\LaravelFlow\Contracts\ApproverResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
+use Padosoft\LaravelFlow\Contracts\LockableFlowStore;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Embedded\EmbeddedMode;
 use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
@@ -21,6 +24,7 @@ use Padosoft\LaravelFlow\Executor\Nodes\ApprovalGateNode;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Graph\Connection;
 use Padosoft\LaravelFlow\Graph\GraphNode;
+use Padosoft\LaravelFlow\Node\AppliesExternalResult;
 use Padosoft\LaravelFlow\Node\DeclaresExternalEffects;
 use Padosoft\LaravelFlow\Node\DeclaresTimeout;
 use Padosoft\LaravelFlow\Node\FlowNodeHandler;
@@ -227,6 +231,11 @@ final class NodeExecutor
         $availableAt = null;
         $external = $resolved->handler instanceof DeclaresExternalEffects;
         $commitHandlerWithRow = $this->embedded() && $store !== null && ! $dryRun && ! $external;
+        $heldTransaction = false;
+
+        if ($external && $this->embedded() && ! $dryRun) {
+            $this->assertNoOpenStoreTransaction($store);
+        }
 
         $run = function () use (
             $runId,
@@ -245,29 +254,22 @@ final class NodeExecutor
             $contentHash,
             $queued,
             $commitHandlerWithRow,
+            $external,
             &$attempts,
             &$availableAt,
+            &$heldTransaction,
         ): NodeExecution {
             while (true) {
                 $attemptStartedAt = ($this->clock)();
                 $attempts++;
                 if ($commitHandlerWithRow && $store !== null) {
-                    try {
-                        $result = $store->transaction(function () use ($resolved, $context, $policy, $attemptStartedAt): NodeResult {
-                            $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $attemptStartedAt);
+                    $this->beginStoreTransaction($store);
+                    $heldTransaction = true;
+                    $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $attemptStartedAt);
 
-                            if (! $result->success && ! $result->paused && ! $result->dryRunSkipped) {
-                                throw new NodeAttemptException($result);
-                            }
-
-                            return $result;
-                        });
-                    } catch (NodeAttemptException $e) {
-                        $result = $e->result;
-                    }
-
-                    if (! $result instanceof NodeResult) {
-                        throw new FlowExecutionException('Embedded node attempt did not return a result.');
+                    if (! $result->success && ! $result->paused && ! $result->dryRunSkipped) {
+                        $this->rollBackStoreTransaction($store);
+                        $heldTransaction = false;
                     }
                 } else {
                     $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $attemptStartedAt);
@@ -357,6 +359,11 @@ final class NodeExecutor
                 } elseif ($queued) {
                     $resumeAt = $result->resumeAt;
                 } elseif ($remaining <= $this->maxInlineDelaySeconds) {
+                    if ($heldTransaction && $store !== null) {
+                        $this->commitStoreTransaction($store);
+                        $heldTransaction = false;
+                    }
+
                     Sleep::for($remaining)->seconds();
                     // The node completes AFTER the wait, so its finish time and
                     // duration must include it (both were captured before the sleep).
@@ -423,25 +430,41 @@ final class NodeExecutor
                 }
             }
 
-            $this->persist($store, $runId, $node, $sequence, $state, $dryRun, [
-                'handler' => $resolved->definition->handlerClass,
-                'attempts' => $attempts,
-                'inputs' => $routed->inputs,
-                'outputs' => $result->success ? $result->outputs : null,
-                'business_impact' => $result->businessImpact,
-                'error_class' => $result->error instanceof Throwable ? $result->error::class : null,
-                'error_message' => $this->redactErrorMessage($result->error?->getMessage()),
-                'dry_run_skipped' => $result->dryRunSkipped,
-                'available_at' => $availableAt,
-                'started_at' => $startedAt,
-                'finished_at' => $finishedAt,
-                'duration_ms' => $this->durationMs($startedAt, $finishedAt),
-                // Only a branching node writes the column, so every other row is
-                // byte-identical to before and an unmigrated database keeps working.
-                ...($activePorts !== null ? ['active_ports' => $activePorts] : []),
-                // Likewise only a timer pause writes resume_at.
-                ...($resumeAt !== null ? ['resume_at' => $resumeAt] : []),
-            ]);
+            if ($heldTransaction && $store !== null && ! $this->storeTransactionOpen($store)) {
+                $this->beginStoreTransaction($store);
+            }
+
+            $writeNode = function () use ($store, $runId, $node, $sequence, $state, $dryRun, $resolved, $context, $routed, $attempts, $availableAt, $startedAt, $finishedAt, $activePorts, $resumeAt, $external, &$result): void {
+                if ($external && $resolved->handler instanceof AppliesExternalResult && ! $dryRun) {
+                    $result = $resolved->handler->apply($context, $result);
+                }
+
+                $this->persist($store, $runId, $node, $sequence, $state, $dryRun, [
+                    'handler' => $resolved->definition->handlerClass,
+                    'attempts' => $attempts,
+                    'inputs' => $routed->inputs,
+                    'outputs' => $result->success ? $result->outputs : null,
+                    'business_impact' => $result->businessImpact,
+                    'error_class' => $result->error instanceof Throwable ? $result->error::class : null,
+                    'error_message' => $this->redactErrorMessage($result->error?->getMessage()),
+                    'dry_run_skipped' => $result->dryRunSkipped,
+                    'available_at' => $availableAt,
+                    'started_at' => $startedAt,
+                    'finished_at' => $finishedAt,
+                    'duration_ms' => $this->durationMs($startedAt, $finishedAt),
+                    // Only a branching node writes the column, so every other row is
+                    // byte-identical to before and an unmigrated database keeps working.
+                    ...($activePorts !== null ? ['active_ports' => $activePorts] : []),
+                    // Likewise only a timer pause writes resume_at.
+                    ...($resumeAt !== null ? ['resume_at' => $resumeAt] : []),
+                ]);
+            };
+
+            if ($external && $this->embedded() && $store !== null && ! $dryRun) {
+                $store->transaction($writeNode);
+            } else {
+                $writeNode();
+            }
 
             // Announced after the paused row is durable (the token already exists).
             if ($issuedApprovalToken !== null) {
@@ -474,7 +497,7 @@ final class NodeExecutor
                 }
             }
 
-            return $this->finished(
+            $execution = $this->finished(
                 $runId,
                 $node,
                 $scope,
@@ -482,30 +505,42 @@ final class NodeExecutor
                 $attempts,
                 $this->durationMs($startedAt, $finishedAt),
             );
+
+            if ($heldTransaction && $store !== null) {
+                $this->commitStoreTransaction($store);
+                $heldTransaction = false;
+            }
+
+            return $execution;
         };
 
-        if ($commitHandlerWithRow && $store !== null) {
-            try {
-                return $store->transaction($run);
-            } catch (Throwable $e) {
-                $finishedAt = ($this->clock)();
-                $this->persist($store, $runId, $node, $sequence, NodeState::Failed, $dryRun, [
-                    'handler' => $resolved->definition->handlerClass,
-                    'attempts' => max(1, $attempts),
-                    'inputs' => $routed->inputs,
-                    'error_class' => $e::class,
-                    'error_message' => $this->redactErrorMessage($e->getMessage()),
-                    'dry_run_skipped' => false,
-                    'started_at' => $startedAt,
-                    'finished_at' => $finishedAt,
-                    'duration_ms' => $this->durationMs($startedAt, $finishedAt),
-                ]);
-
-                return $this->finished($runId, $node, $scope, new NodeExecution($node->id, NodeState::Failed, [], $e, errorMessage: $this->redactedOrNull($e->getMessage())), max(1, $attempts), $this->durationMs($startedAt, $finishedAt));
+        try {
+            return $run();
+        } catch (Throwable $e) {
+            if ($heldTransaction && $store !== null) {
+                $this->rollBackStoreTransaction($store);
+                $heldTransaction = false;
             }
-        }
 
-        return $run();
+            if (! $commitHandlerWithRow || $store === null) {
+                throw $e;
+            }
+
+            $finishedAt = ($this->clock)();
+            $this->persist($store, $runId, $node, $sequence, NodeState::Failed, $dryRun, [
+                'handler' => $resolved->definition->handlerClass,
+                'attempts' => max(1, $attempts),
+                'inputs' => $routed->inputs,
+                'error_class' => $e::class,
+                'error_message' => $this->redactErrorMessage($e->getMessage()),
+                'dry_run_skipped' => false,
+                'started_at' => $startedAt,
+                'finished_at' => $finishedAt,
+                'duration_ms' => $this->durationMs($startedAt, $finishedAt),
+            ]);
+
+            return $this->finished($runId, $node, $scope, new NodeExecution($node->id, NodeState::Failed, [], $e, errorMessage: $this->redactedOrNull($e->getMessage())), max(1, $attempts), $this->durationMs($startedAt, $finishedAt));
+        }
     }
 
     /**
@@ -719,6 +754,49 @@ final class NodeExecutor
     private function durationMs(DateTimeImmutable $startedAt, DateTimeImmutable $finishedAt): int
     {
         return (int) round(((float) $finishedAt->format('U.u') - (float) $startedAt->format('U.u')) * 1000);
+    }
+
+    private function assertNoOpenStoreTransaction(?FlowStore $store): void
+    {
+        if ($this->storeTransactionLevel($store) > 0) {
+            throw new FlowExecutionException('A node that declares external effects cannot run while the host transaction is open. Close the host transaction, call the node, then reopen.');
+        }
+    }
+
+    private function beginStoreTransaction(FlowStore $store): void
+    {
+        $this->storeConnection($store)->beginTransaction();
+    }
+
+    private function commitStoreTransaction(FlowStore $store): void
+    {
+        $this->storeConnection($store)->commit();
+    }
+
+    private function rollBackStoreTransaction(FlowStore $store): void
+    {
+        $connection = $this->storeConnection($store);
+
+        if ($connection->transactionLevel() > 0) {
+            $connection->rollBack();
+        }
+    }
+
+    private function storeTransactionOpen(FlowStore $store): bool
+    {
+        return $this->storeTransactionLevel($store) > 0;
+    }
+
+    private function storeTransactionLevel(?FlowStore $store): int
+    {
+        return $this->storeConnection($store)->transactionLevel();
+    }
+
+    private function storeConnection(?FlowStore $store): ConnectionInterface
+    {
+        $name = $store instanceof LockableFlowStore ? $store->connectionName() : null;
+
+        return DB::connection($name);
     }
 
     private function embedded(): bool

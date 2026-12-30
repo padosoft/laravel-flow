@@ -13,6 +13,7 @@ use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Database\ConnectionResolverInterface;
 use Illuminate\Support\Facades\Date;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\ServiceProvider;
 use InvalidArgumentException;
 use Padosoft\LaravelFlow\Approval\AllowTokenHolderApproverResolver;
@@ -53,7 +54,9 @@ use Padosoft\LaravelFlow\Embedded\EmbeddedMode;
 use Padosoft\LaravelFlow\Embedded\HostDelegatingApprovalRepository;
 use Padosoft\LaravelFlow\Embedded\MapApprovalGateResolver;
 use Padosoft\LaravelFlow\Embedded\NullTenantStamp;
+use Padosoft\LaravelFlow\Embedded\TenantColumnGuard;
 use Padosoft\LaravelFlow\Exceptions\FlowInputException;
+use Padosoft\LaravelFlow\Exceptions\PersistenceUnavailableException;
 use Padosoft\LaravelFlow\Executor\Attributes\Retry;
 use Padosoft\LaravelFlow\Executor\ChildFlowRunner;
 use Padosoft\LaravelFlow\Executor\GraphApprovalCoordinator;
@@ -642,8 +645,12 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             __DIR__.'/../database/migrations/2026_12_12_000002_add_approvers_to_flow_approvals.php' => $this->app->databasePath('migrations/2026_12_12_000002_add_approvers_to_flow_approvals.php'),
             __DIR__.'/../database/migrations/2026_12_12_000003_create_flow_run_daily_stats_table.php' => $this->app->databasePath('migrations/2026_12_12_000003_create_flow_run_daily_stats_table.php'),
             __DIR__.'/../database/migrations/2026_12_30_000001_add_embedded_mode_columns.php' => $this->app->databasePath('migrations/2026_12_30_000001_add_embedded_mode_columns.php'),
-            __DIR__.'/../database/migrations/2026_12_30_000002_embedded_idempotency_per_tenant.php' => $this->app->databasePath('migrations/2026_12_30_000002_embedded_idempotency_per_tenant.php'),
         ], 'laravel-flow-migrations');
+
+        $this->publishesMigrations([
+            __DIR__.'/../database/migrations/2026_12_30_000001_add_embedded_mode_columns.php' => $this->app->databasePath('migrations/2026_12_30_000001_add_embedded_mode_columns.php'),
+            __DIR__.'/../database/migrations/2026_12_30_000002_embedded_idempotency_per_tenant.php' => $this->app->databasePath('migrations/2026_12_30_000002_embedded_idempotency_per_tenant.php'),
+        ], 'laravel-flow-embedded-migrations');
 
         $this->commands([
             ApproveFlowCommand::class,
@@ -658,6 +665,38 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             TaintCommand::class,
             ResumeDueTimersCommand::class,
         ]);
+
+        $this->app->booted(function (): void {
+            $this->assertEmbeddedTenantColumn();
+        });
+    }
+
+    private function assertEmbeddedTenantColumn(): void
+    {
+        $config = $this->app->make(ConfigRepository::class);
+
+        if (! EmbeddedMode::isEmbedded($config) || ! (bool) $config->get('laravel-flow.persistence.enabled', false)) {
+            return;
+        }
+
+        $connection = $config->get('laravel-flow.default_storage');
+        $connection = is_string($connection) && $connection !== '' ? $connection : null;
+        $tenantKey = EmbeddedMode::tenantKey($config);
+
+        try {
+            $schema = Schema::connection($connection);
+
+            if (! $schema->hasTable('flow_runs')) {
+                return;
+            }
+
+            TenantColumnGuard::require(true, $schema->hasColumn('flow_runs', $tenantKey), 'flow_runs', $tenantKey);
+        } catch (PersistenceUnavailableException $e) {
+            throw $e;
+        } catch (Throwable) {
+            // The connection is not ready yet (fresh install, missing driver).
+            // The first embedded query raises the same explicit error.
+        }
     }
 
     private function discoverNodes(NodeRegistry $registry, Container $app): void

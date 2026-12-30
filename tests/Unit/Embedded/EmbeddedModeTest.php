@@ -6,9 +6,12 @@ namespace Padosoft\LaravelFlow\Tests\Unit\Embedded;
 
 use DateTimeImmutable;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Sleep;
 use Padosoft\LaravelFlow\Contracts\ApprovalGateResolver;
+use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
 use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\LockableFlowStore;
@@ -16,10 +19,14 @@ use Padosoft\LaravelFlow\Contracts\OutboxRepository;
 use Padosoft\LaravelFlow\Contracts\TenantStamp;
 use Padosoft\LaravelFlow\Embedded\ArrayTenantStamp;
 use Padosoft\LaravelFlow\Embedded\MapApprovalGateResolver;
+use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
+use Padosoft\LaravelFlow\Exceptions\InputSchemaViolationException;
+use Padosoft\LaravelFlow\Exceptions\PersistenceUnavailableException;
 use Padosoft\LaravelFlow\Executor\Jobs\NodeJob;
 use Padosoft\LaravelFlow\Executor\QueueGraphCoordinator;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Executor\State\RunState;
+use Padosoft\LaravelFlow\Executor\TimerResumer;
 use Padosoft\LaravelFlow\FlowEngine;
 use Padosoft\LaravelFlow\FlowExecutionOptions;
 use Padosoft\LaravelFlow\Graph\Connection;
@@ -29,9 +36,12 @@ use Padosoft\LaravelFlow\Models\FlowApprovalRecord;
 use Padosoft\LaravelFlow\Models\FlowRunNodeRecord;
 use Padosoft\LaravelFlow\Models\FlowRunRecord;
 use Padosoft\LaravelFlow\Persistence\EloquentWebhookOutboxRepository;
+use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\BackoffProbeNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\CrashAfterDomainWriteNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\DomainWriteNode;
+use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\ExternalApplyNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\ExternalCallNode;
+use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\ExternalLinearHandler;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\FlakyThenSucceedsNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\HostContextResolver;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\HostOutbox;
@@ -40,6 +50,7 @@ use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\SlowNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\CompensatableRecordingNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\FailingGraphNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\JsonEmitNode;
+use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\TimerNode;
 use Padosoft\LaravelFlow\Tests\Unit\Persistence\PersistenceTestCase;
 use Padosoft\LaravelFlow\Tests\Unit\Stubs\AlwaysSucceedsHandler;
 use RuntimeException;
@@ -65,7 +76,11 @@ final class EmbeddedModeTest extends PersistenceTestCase
             CompensatableRecordingNode::class,
             FlakyThenSucceedsNode::class,
             SlowNode::class,
+            ExternalApplyNode::class,
+            BackoffProbeNode::class,
+            TimerNode::class,
         ]);
+        $app['config']->set('laravel-flow.executor.max_inline_delay_seconds', 0);
     }
 
     protected function setUp(): void
@@ -77,8 +92,16 @@ final class EmbeddedModeTest extends PersistenceTestCase
         DomainWriteNode::$invocations = 0;
         FlakyThenSucceedsNode::$invocations = 0;
         ExternalCallNode::$sawOpenTransaction = false;
+        ExternalApplyNode::$calledInsideTransaction = false;
+        ExternalApplyNode::$appliedInsideTransaction = false;
+        ExternalLinearHandler::$sawOpenTransaction = false;
+        BackoffProbeNode::$invocations = 0;
+        BackoffProbeNode::$transactionLevels = [];
+        TimerNode::$executions = 0;
         RecordingHostGate::$requests = [];
         CompensatableRecordingNode::reset();
+        Carbon::setTestNow();
+        Sleep::fake(false);
 
         $stamp = new ArrayTenantStamp('org_id');
         $stamp->setTenantId('org-a');
@@ -360,16 +383,30 @@ final class EmbeddedModeTest extends PersistenceTestCase
 
     public function test_coordinator_locks_on_the_store_connection(): void
     {
+        $this->app['config']->set('database.connections.other', [
+            'database' => ':memory:',
+            'driver' => 'sqlite',
+            'foreign_key_constraints' => true,
+            'prefix' => '',
+        ]);
+        $this->app['config']->set('database.default', 'other');
+        $this->app['config']->set('laravel-flow.default_storage', 'testing');
+        $this->app->forgetInstance(FlowStore::class);
+        $this->app->forgetInstance(QueueGraphCoordinator::class);
+        $this->app->forgetInstance(FlowEngine::class);
+
         $store = $this->app->make(FlowStore::class);
         $this->assertInstanceOf(LockableFlowStore::class, $store);
         $this->assertSame('testing', $store->connectionName());
+        $this->assertFalse(Schema::connection('other')->hasTable('flow_runs'));
 
-        $graph = $this->writeGraph();
+        $graph = new GraphDefinition([new GraphNode('emit', 'test.jsonemit')], []);
         $runId = $this->engine()->dispatchGraph($graph, []);
-        $coordinator = $this->app->make(QueueGraphCoordinator::class);
-        $decision = $coordinator->advance($runId, $graph);
-        $this->assertTrue($decision->allTerminal || $decision->claimed === [] || $decision->claimed !== []);
-        $this->assertSame(RunState::Succeeded->value, FlowRunRecord::query()->where('id', $runId)->value('status'));
+        $decision = $this->app->make(QueueGraphCoordinator::class)->advance($runId, $graph);
+
+        $this->assertTrue($decision->allTerminal);
+        $this->assertSame(RunState::Succeeded->value, DB::connection('testing')->table('flow_runs')->where('id', $runId)->value('status'));
+        $this->assertFalse(Schema::connection('other')->hasTable('flow_runs'));
     }
 
     public function test_dry_run_writes_nothing(): void
@@ -395,6 +432,176 @@ final class EmbeddedModeTest extends PersistenceTestCase
 
         $result = $this->engine()->runGraph($graph, []);
         $this->assertContains($result->state, [RunState::Failed, RunState::Compensated, RunState::PartiallySucceeded]);
+        $this->assertSame(['ok'], CompensatableRecordingNode::$log);
+    }
+
+    public function test_external_apply_writes_domain_row_in_the_reopened_transaction(): void
+    {
+        $graph = new GraphDefinition(
+            [new GraphNode('ext', 'test.external-apply')],
+            [],
+        );
+
+        $result = $this->engine()->runGraph($graph, []);
+
+        $this->assertSame(RunState::Succeeded, $result->state);
+        $this->assertFalse(ExternalApplyNode::$calledInsideTransaction);
+        $this->assertTrue(ExternalApplyNode::$appliedInsideTransaction);
+        $this->assertSame(1, DB::table('host_processes')->count());
+        $this->assertSame(NodeState::Succeeded->value, FlowRunNodeRecord::query()->where('node_id', 'ext')->value('status'));
+    }
+
+    public function test_external_effect_is_refused_while_the_host_transaction_is_open(): void
+    {
+        $graph = new GraphDefinition(
+            [new GraphNode('ext', 'test.external-call')],
+            [],
+        );
+
+        try {
+            DB::connection('testing')->transaction(function () use ($graph): void {
+                $this->engine()->runGraph($graph, []);
+            });
+            $this->fail('Expected the open host transaction to refuse the external call.');
+        } catch (FlowExecutionException $e) {
+            $this->assertStringContainsString('host transaction is open', $e->getMessage());
+        }
+
+        $this->assertFalse(ExternalCallNode::$sawOpenTransaction);
+    }
+
+    public function test_linear_external_step_runs_outside_the_store_transaction(): void
+    {
+        $this->engine()->define('embedded.external-linear')
+            ->step('call', ExternalLinearHandler::class)
+            ->register();
+
+        $run = $this->engine()->execute('embedded.external-linear', []);
+
+        $this->assertSame('succeeded', $run->status);
+        $this->assertFalse(ExternalLinearHandler::$sawOpenTransaction);
+    }
+
+    public function test_retry_backoff_runs_outside_the_node_transaction(): void
+    {
+        Sleep::fake();
+
+        $graph = new GraphDefinition(
+            [new GraphNode('probe', 'test.backoff-probe')],
+            [],
+        );
+
+        $result = $this->engine()->runGraph($graph, []);
+
+        $this->assertSame(RunState::Succeeded, $result->state);
+        $this->assertSame(2, BackoffProbeNode::$invocations);
+        $this->assertSame([1, 1], BackoffProbeNode::$transactionLevels);
+        Sleep::assertSleptTimes(1);
+    }
+
+    public function test_timer_resumer_completes_a_due_embedded_timer(): void
+    {
+        Carbon::setTestNow('2026-12-30 10:00:00');
+        $graph = new GraphDefinition(
+            [new GraphNode('t', 'test.timer', ['seconds' => 60])],
+            [],
+        );
+
+        $runId = $this->engine()->dispatchGraph($graph, []);
+        $this->assertSame(NodeState::Paused->value, FlowRunNodeRecord::query()->where('run_id', $runId)->where('node_id', 't')->value('status'));
+
+        Carbon::setTestNow('2026-12-30 10:01:01');
+        $outcome = $this->app->make(TimerResumer::class)->resume($runId, 't');
+
+        $this->assertTrue($outcome->wasResumed());
+        $this->assertSame(NodeState::Succeeded->value, FlowRunNodeRecord::query()->where('run_id', $runId)->where('node_id', 't')->value('status'));
+        $this->assertSame(1, TimerNode::$executions);
+    }
+
+    public function test_due_timer_sweeper_restores_tenant_and_resumes(): void
+    {
+        Carbon::setTestNow('2026-12-30 10:00:00');
+        $graph = new GraphDefinition(
+            [new GraphNode('t', 'test.timer', ['seconds' => 60])],
+            [],
+        );
+
+        $runId = $this->engine()->dispatchGraph($graph, []);
+        $stamp = $this->app->make(TenantStamp::class);
+        $this->assertInstanceOf(ArrayTenantStamp::class, $stamp);
+        $stamp->setTenantId(null);
+
+        $this->assertNull($this->app->make(FlowStore::class)->runs()->find($runId));
+
+        Carbon::setTestNow('2026-12-30 10:01:01');
+        $this->artisan('flow:resume-due-timers --sync')->assertExitCode(0);
+
+        $stamp->setTenantId('org-a');
+        $this->assertSame(NodeState::Succeeded->value, FlowRunNodeRecord::query()->where('run_id', $runId)->where('node_id', 't')->value('status'));
+        $this->assertSame('succeeded', FlowRunRecord::query()->where('id', $runId)->value('status'));
+    }
+
+    public function test_embedded_input_schema_rejects_invalid_input_before_any_write(): void
+    {
+        $graph = new GraphDefinition(
+            [new GraphNode('write', 'test.domain-write')],
+            [],
+            ['input_schema' => ['fields' => [['key' => 'month', 'type' => 'month', 'required' => true]]]],
+        );
+        $repository = $this->app->make(DefinitionRepository::class);
+        $draft = $repository->createDraft('embedded.schema', $graph);
+        $repository->publish('embedded.schema', $draft->version);
+
+        try {
+            $this->engine()->runDefinition('embedded.schema', null, ['month' => '2026-13']);
+            $this->fail('Expected InputSchemaViolationException');
+        } catch (InputSchemaViolationException) {
+        }
+
+        $this->assertSame(0, FlowRunRecord::query()->count());
+        $this->assertSame(0, DB::table('host_processes')->count());
+
+        $result = $this->engine()->runDefinition('embedded.schema', null, ['month' => '2026-12']);
+        $this->assertSame(RunState::Succeeded, $result->state);
+        $this->assertSame(1, DB::table('host_processes')->count());
+    }
+
+    public function test_embedded_control_nodes_route_merge_and_respond(): void
+    {
+        $graph = new GraphDefinition(
+            [
+                new GraphNode('gate', 'flow.conditions', [
+                    'group' => ['op' => 'and', 'items' => [['field' => 'ok', 'operator' => 'eq', 'value' => true]]],
+                ]),
+                new GraphNode('yes', 'test.jsonemit'),
+                new GraphNode('join', 'flow.merge'),
+                new GraphNode('answer', 'flow.respond', ['text' => 'done']),
+            ],
+            [
+                new Connection('gate', 'true', 'join', 'items'),
+                new Connection('yes', 'data', 'join', 'items'),
+                new Connection('join', 'merged', 'answer', 'in'),
+            ],
+        );
+
+        $result = $this->engine()->runGraph($graph, ['ok' => true]);
+
+        $this->assertSame(RunState::Succeeded, $result->state);
+        $this->assertSame(NodeState::Succeeded->value, FlowRunNodeRecord::query()->where('node_id', 'gate')->value('status'));
+        $this->assertSame(NodeState::Succeeded->value, FlowRunNodeRecord::query()->where('node_id', 'join')->value('status'));
+        $this->assertSame(NodeState::Succeeded->value, FlowRunNodeRecord::query()->where('node_id', 'answer')->value('status'));
+    }
+
+    public function test_missing_tenant_column_fails_closed(): void
+    {
+        Schema::table('flow_runs', function (Blueprint $table): void {
+            $table->dropIndex(['org_id']);
+            $table->dropColumn('org_id');
+        });
+        $this->app->forgetInstance(FlowStore::class);
+
+        $this->expectException(PersistenceUnavailableException::class);
+        $this->app->make(FlowStore::class)->runs()->find('missing');
     }
 
     private function engine(): FlowEngine

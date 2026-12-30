@@ -9,15 +9,17 @@ use Illuminate\Support\Facades\Schema;
 use Padosoft\LaravelFlow\Contracts\ConditionalRunRepository;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Contracts\RunRepository;
+use Padosoft\LaravelFlow\Contracts\SystemRunLookup;
 use Padosoft\LaravelFlow\Contracts\TenantStamp;
 use Padosoft\LaravelFlow\Embedded\NullTenantStamp;
+use Padosoft\LaravelFlow\Embedded\TenantColumnGuard;
 use Padosoft\LaravelFlow\Models\FlowRunRecord;
 use RuntimeException;
 
 /**
  * @internal
  */
-final class EloquentRunRepository implements ConditionalRunRepository, RunRepository
+final class EloquentRunRepository implements ConditionalRunRepository, RunRepository, SystemRunLookup
 {
     /**
      * @var list<string>
@@ -100,6 +102,11 @@ final class EloquentRunRepository implements ConditionalRunRepository, RunReposi
         return $query->first();
     }
 
+    public function findForSystem(string $runId): ?FlowRunRecord
+    {
+        return $this->newModel()->newQuery()->where('id', $runId)->first();
+    }
+
     public function findByIdempotencyKey(string $idempotencyKey): ?FlowRunRecord
     {
         $query = $this->newModel()->newQuery()
@@ -120,7 +127,9 @@ final class EloquentRunRepository implements ConditionalRunRepository, RunReposi
      */
     private function stamp(array $attributes): array
     {
-        if (! $this->embedded || ! $this->tenantColumnExists()) {
+        TenantColumnGuard::require($this->embedded, $this->tenantColumnExists(), 'flow_runs', $this->tenant->tenantKey());
+
+        if (! $this->embedded) {
             return $attributes;
         }
 
@@ -138,7 +147,9 @@ final class EloquentRunRepository implements ConditionalRunRepository, RunReposi
      */
     private function scopeTenant(mixed $query): void
     {
-        if (! $this->embedded || ! $this->tenantColumnExists()) {
+        TenantColumnGuard::require($this->embedded, $this->tenantColumnExists(), 'flow_runs', $this->tenant->tenantKey());
+
+        if (! $this->embedded) {
             return;
         }
 

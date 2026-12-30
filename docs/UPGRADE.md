@@ -32,8 +32,8 @@ No action is required if you stay on the owned store (`persistence.mode` omitted
 Embedded mode is opt-in (`persistence.mode = embedded`). Then:
 
 - Point `default_storage` at the domain connection.
-- Implement and bind the host contracts listed in [`docs/EMBEDDED_MODE.md`](EMBEDDED_MODE.md), or keep the Flow tables and run `2026_12_30_000001_add_embedded_mode_columns`.
-- Run `2026_12_30_000002_embedded_idempotency_per_tenant` only when embedded mode uses the Flow tables.
+- Implement and bind the host contracts listed in [`docs/EMBEDDED_MODE.md`](EMBEDDED_MODE.md), or keep the Flow tables and publish `php artisan vendor:publish --tag=laravel-flow-embedded-migrations`.
+- Do not publish `2026_12_30_000002_embedded_idempotency_per_tenant` on an owned store. The standard `laravel-flow-migrations` tag leaves the global unique on `idempotency_key`.
 - Bind `ExecutionContextResolver` so `restore()` enters the tenant before any query.
 - Resume host-gate pauses with `Flow::resumeFromHostGate()` inside the decision transaction.
 

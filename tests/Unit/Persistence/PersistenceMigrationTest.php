@@ -430,6 +430,33 @@ final class PersistenceMigrationTest extends PersistenceTestCase
         $this->assertFalse(Schema::hasColumn('flow_runs', 'definition_checksum'));
     }
 
+    public function test_standard_migrations_keep_global_idempotency_uniqueness(): void
+    {
+        $this->migrateFlowTables();
+
+        $this->assertTrue(Schema::hasColumn('flow_runs', 'org_id'));
+
+        DB::table('flow_runs')->insert([
+            'id' => '00000000-0000-4000-8000-000000000201',
+            'definition_name' => 'owned.idempotency',
+            'dry_run' => false,
+            'status' => 'succeeded',
+            'idempotency_key' => 'same-key',
+            'org_id' => 'org-a',
+        ]);
+
+        $this->expectException(QueryException::class);
+
+        DB::table('flow_runs')->insert([
+            'id' => '00000000-0000-4000-8000-000000000202',
+            'definition_name' => 'owned.idempotency',
+            'dry_run' => false,
+            'status' => 'succeeded',
+            'idempotency_key' => 'same-key',
+            'org_id' => 'org-b',
+        ]);
+    }
+
     public function test_approval_and_webhook_tables_cascade_when_run_is_deleted(): void
     {
         $this->migrateFlowTables();

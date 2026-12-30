@@ -9,7 +9,9 @@ use Illuminate\Contracts\Bus\Dispatcher as BusDispatcher;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Support\Facades\Date;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
+use Padosoft\LaravelFlow\Contracts\SystemRunLookup;
 use Padosoft\LaravelFlow\Contracts\TimerRepository;
+use Padosoft\LaravelFlow\Embedded\EmbeddedMode;
 use Padosoft\LaravelFlow\Executor\Jobs\ResumeTimerJob;
 use Throwable;
 
@@ -75,10 +77,22 @@ final class ResumeDueTimersCommand extends Command
         $queue = is_string($queue) && $queue !== '' ? $queue : null;
 
         foreach ($due as $timer) {
-            // The sweeper runs outside any host context: each job carries the
-            // context captured when its run started, restored before it queries.
-            $run = $store->runs()->find($timer['run_id']);
+            // The sweeper runs outside any host context. Tenant-scoped find()
+            // would match nothing (`1 = 0`), so the run is loaded through the
+            // declared system lookup and the job carries context plus tenant.
+            $runs = $store->runs();
+            $run = $runs instanceof SystemRunLookup
+                ? $runs->findForSystem($timer['run_id'])
+                : $runs->find($timer['run_id']);
             $executionContext = is_array($run?->execution_context) ? $run->execution_context : [];
+            $tenantKey = EmbeddedMode::tenantKey($config);
+            $tenantId = $run?->getAttribute($tenantKey);
+
+            if (is_string($tenantId) && $tenantId !== '') {
+                $executionContext[$tenantKey] = $tenantId;
+                $executionContext['tenant'] ??= $tenantId;
+            }
+
             $runQueue = $run?->queue;
             $job = new ResumeTimerJob($timer['run_id'], $timer['node_id'], is_string($runQueue) && $runQueue !== '' ? $runQueue : $queue, $executionContext);
 

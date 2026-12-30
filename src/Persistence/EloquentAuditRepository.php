@@ -11,6 +11,7 @@ use Padosoft\LaravelFlow\Contracts\AuditRepository;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Contracts\TenantStamp;
 use Padosoft\LaravelFlow\Embedded\NullTenantStamp;
+use Padosoft\LaravelFlow\Embedded\TenantColumnGuard;
 use Padosoft\LaravelFlow\Models\FlowAuditRecord;
 
 /**
@@ -54,7 +55,9 @@ final class EloquentAuditRepository implements AuditRepository
             'step_name' => $stepName,
         ];
 
-        if ($this->embedded && $this->tenantColumnExists() && $this->tenant->tenantId() !== null) {
+        TenantColumnGuard::require($this->embedded, $this->tenantColumnExists(), 'flow_audit', $this->tenant->tenantKey());
+
+        if ($this->embedded && $this->tenant->tenantId() !== null) {
             $row[$this->tenant->tenantKey()] = $this->tenant->tenantId();
         }
 
@@ -67,7 +70,9 @@ final class EloquentAuditRepository implements AuditRepository
     {
         $query = $this->newModel()->newQuery()->where('run_id', $runId);
 
-        if ($this->embedded && $this->tenantColumnExists()) {
+        TenantColumnGuard::require($this->embedded, $this->tenantColumnExists(), 'flow_audit', $this->tenant->tenantKey());
+
+        if ($this->embedded) {
             $tenantId = $this->tenant->tenantId();
             $tenantId === null ? $query->whereRaw('1 = 0') : $query->where($this->tenant->tenantKey(), $tenantId);
         }

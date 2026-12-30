@@ -35,8 +35,10 @@ Bind `FlowStore`, `ApprovalRepository`, `OutboxRepository`, and `TenantStamp` wh
 2. If the host already opened a transaction on that connection, `FlowStore::transaction()` participates and does not commit.
 3. If no transaction is open, Flow opens and closes one on the store connection.
 4. A node that only writes the host database runs in the same commit as the node row.
-5. A node that calls the network or a model implements `Node\DeclaresExternalEffects`. Flow closes the unit of work, runs the handler, then reopens a transaction and writes the node row.
-6. `ExecutionContextResolver::restore()` must enter the tenant before any query. It must not hold a transaction across an external call.
+5. A node that calls the network or a model implements `Node\DeclaresExternalEffects`. Flow runs the handler with no open store transaction, then reopens a transaction and writes the node row. If the handler implements `Node\AppliesExternalResult`, `apply()` runs in that same reopened transaction.
+6. Retry backoff and inline timer sleep run outside the node transaction.
+7. If the host transaction is already open, Flow refuses a `DeclaresExternalEffects` node instead of calling it inside that transaction.
+8. `ExecutionContextResolver::restore()` must enter the tenant before any query. It must not hold a transaction across an external call.
 
 ## Host gates
 
@@ -48,11 +50,11 @@ In embedded mode `flow.approval` calls `HostApprovalGate::request()` and pauses 
 
 Bind `OutboxRepository` to the host publisher so the event is written in the change transaction.
 
-If the Flow webhook relay stays in use, claim increments `lease_epoch` and records `lease_owner`. Completion is accepted only when epoch, owner, and lease expiry still match. The additive migration adds those columns; owned-store claim still compares `attempts`.
+If the Flow webhook relay stays in use in embedded mode, claim increments `lease_epoch` and records `lease_owner`. Completion is accepted only when epoch, owner, and lease expiry still match. Owned mode keeps the 3.1 `attempts` compare even when those columns exist.
 
 ## Multi-tenant idempotency
 
-When the host keeps the Flow tables, run the additive `org_id` migration and, for embedded mode only, `2026_12_30_000002_embedded_idempotency_per_tenant`. Idempotency is then unique per tenant. Jobs carry `run_id`, domain id, and tenant in the execution context. Re-running a job does not repeat a terminal node.
+When the host keeps the Flow tables, publish `php artisan vendor:publish --tag=laravel-flow-embedded-migrations` and migrate. That tag adds the configured `tenant_key` column and replaces the global idempotency unique with a per-tenant unique. The standard `laravel-flow-migrations` tag does not publish the idempotency change. If the tenant column is missing, embedded mode raises `PersistenceUnavailableException`. Jobs carry `run_id`, domain id, and tenant in the execution context. `flow:resume-due-timers` loads the run through `SystemRunLookup` so the sweeper can restore the tenant. Re-running a job does not repeat a terminal node.
 
 ## Minimal host sketch
 

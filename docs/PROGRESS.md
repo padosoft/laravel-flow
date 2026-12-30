@@ -1,5 +1,9 @@
 # Progress
 
+## 2026-12-30 - Flow 3.2 embedded mode review fixes on PR #128
+
+Independent review of head `0b6990d` is addressed on `cursor/flow-embedded-mode-3-2-b638`. Owned mode keeps the 3.1 global idempotency unique and the attempts compare. Embedded migrations publish under `laravel-flow-embedded-migrations`. Timer sweep uses `SystemRunLookup`. External-effect nodes refuse an open host transaction and apply in the reopened transaction. Retry backoff and inline timer sleep stay outside the node transaction. PostgreSQL RLS is covered by a CI job. Do not merge or tag from this handoff.
+
 ## 2026-09-27 - v2.6.0 released (branching + timers) and `laravel-flow-connect` v1.1.0 nodes
 
 - **Core #115 (timed resume) MERGED** (squash `4b531fe`) after **7 Codex review rounds**, 9 real findings, all fixed with tests: retry-safe resume (`resume_at` kept so a retry re-drives the idempotent coordinator), sweeper recovery of a completed-but-stalled timer (including a leaf timer with no `pending` node), post-sleep `finished_at`/`duration_ms` and a recomputed queued `duration_ms` (capped to the 32-bit column), a timed pause never node-cached even when it completes inline, terminal runs filtered out of the sweep so stale rows cannot starve `--limit`, and the UPGRADE note listing all four `TimerRepository` methods.

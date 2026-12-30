@@ -12,7 +12,7 @@ php artisan flow:deliver-webhooks
 ```
 
 ::: callout tip "Schedule it" icon:clock
-When webhooks are enabled, schedule the command at a short interval, such as once per minute. The outbox uses attempt counts and retry scheduling.
+When webhooks are enabled, schedule the command at a short interval, such as once per minute. The outbox uses attempt counts and retry scheduling. When the additive lease columns are present, claim also increments `lease_epoch` and completion requires matching epoch, owner, and lease expiry. In embedded mode the host may bind `OutboxRepository` instead of the Flow relay.
 :::
 
 ## Signature

@@ -92,6 +92,12 @@ final class PublicApiContractTest extends TestCase
         yield 'RedactorAwareFlowStore contract' => ['Padosoft\\LaravelFlow\\Contracts\\RedactorAwareFlowStore'];
         yield 'RedactorAwareApprovalRepository contract' => ['Padosoft\\LaravelFlow\\Contracts\\RedactorAwareApprovalRepository'];
         yield 'FlowTrigger contract' => ['Padosoft\\LaravelFlow\\Contracts\\FlowTrigger'];
+        yield 'LockableFlowStore contract (3.2)' => ['Padosoft\\LaravelFlow\\Contracts\\LockableFlowStore'];
+        yield 'OutboxRepository contract (3.2)' => ['Padosoft\\LaravelFlow\\Contracts\\OutboxRepository'];
+        yield 'HostApprovalGate contract (3.2)' => ['Padosoft\\LaravelFlow\\Contracts\\HostApprovalGate'];
+        yield 'ApprovalGateResolver contract (3.2)' => ['Padosoft\\LaravelFlow\\Contracts\\ApprovalGateResolver'];
+        yield 'TenantStamp contract (3.2)' => ['Padosoft\\LaravelFlow\\Contracts\\TenantStamp'];
+        yield 'DeclaresExternalEffects (3.2)' => ['Padosoft\\LaravelFlow\\Node\\DeclaresExternalEffects'];
 
         yield 'FlowDashboardReadModel' => ['Padosoft\\LaravelFlow\\Dashboard\\FlowDashboardReadModel'];
         yield 'DashboardActionAuthorizer' => ['Padosoft\\LaravelFlow\\Dashboard\\Authorization\\DashboardActionAuthorizer'];

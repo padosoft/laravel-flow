@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [3.2.0] — 2026-12-30
+
+Additive embedded mode. The owned Eloquent store remains the default and keeps the 3.1 behaviour.
+
+### Added
+
+- **`laravel-flow.persistence.mode`**: `owned` (default) or `embedded`. Embedded mode is opt-in.
+- **Reentrant `FlowStore::transaction()`** on the Eloquent store when mode is `embedded`: an already-open transaction on the store connection is joined and not committed.
+- **Same-commit node writes**: in embedded mode a local node handler and the node row share one store transaction. A handler that implements `Node\DeclaresExternalEffects` runs outside that transaction (close, call, reopen, apply).
+- **Host contracts**: `LockableFlowStore`, `OutboxRepository`, `HostApprovalGate`, `ApprovalGateResolver`, `TenantStamp`. `flow.approval` in embedded mode calls the host gate and pauses on the returned id. `FlowEngine::resumeFromHostGate()` resumes inside the host decision transaction.
+- **Outbox fencing**: additive nullable `lease_epoch` and `lease_owner` on `flow_webhook_outbox`. Claim increments the epoch; completion requires matching epoch, owner, and lease expiry.
+- **Tenant stamp**: configurable `persistence.tenant_key` (default `org_id`) written on Flow rows in embedded mode. Jobs carry run id, domain id, and tenant. Idempotency is unique per tenant after the embedded-only migration.
+- Coordinator and timer locks go through `LockableFlowStore` on the store connection.
+- Host guide: [`docs/EMBEDDED_MODE.md`](docs/EMBEDDED_MODE.md).
+
+### Upgrade
+
+No action is required for hosts that stay on the owned store. Publish the additive `org_id` / lease columns only if you opt into embedded mode on the Flow tables.
+
 ## [3.1.0] — 2026-12-20
 
 Launching published definitions on request (a person, a chat, a scheduler) with declared parameters, and getting an answer back. Additive only: no signature changed and the checksum of existing definitions is unchanged.

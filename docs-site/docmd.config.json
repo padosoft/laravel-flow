@@ -108,6 +108,10 @@
         {
           "title": "Worked Example",
           "path": "/guides/worked-example"
+        },
+        {
+          "title": "Embedded mode",
+          "path": "/guides/embedded-mode"
         }
       ]
     },

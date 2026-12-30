@@ -60,6 +60,15 @@ return [
     'persistence' => [
         'enabled' => env('LARAVEL_FLOW_PERSISTENCE_ENABLED', false),
 
+        // owned (default): Flow 3.1 Eloquent tables and bindings.
+        // embedded: host store, reentrant transactions, host approval gates.
+        'mode' => env('LARAVEL_FLOW_PERSISTENCE_MODE', 'owned'),
+
+        // Column stamped on Flow rows in embedded mode when the host still
+        // uses the Flow tables. Idempotency is unique per tenant in that mode
+        // after the dedicated migration.
+        'tenant_key' => env('LARAVEL_FLOW_TENANT_KEY', 'org_id'),
+
         'redaction' => [
             'enabled' => env('LARAVEL_FLOW_REDACTION_ENABLED', true),
             'replacement' => env('LARAVEL_FLOW_REDACTION_REPLACEMENT', '[redacted]'),
@@ -125,6 +134,8 @@ return [
         // Who may decide a flow.approval gate (Contracts\ApproverResolver).
         // The default lets whoever holds the token decide, as in 2.x.
         'approver_resolver' => AllowTokenHolderApproverResolver::class,
+        // Embedded mode: ApprovalGateResolver choosing a HostApprovalGate per node.
+        'gate_resolver' => null,
     ],
 
     // flow.conditions: how a leaf's `field` is read (Contracts\ConditionFieldResolver).

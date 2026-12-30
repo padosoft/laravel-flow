@@ -27,8 +27,10 @@ use Padosoft\LaravelFlow\Contracts\ConditionalRunRepository;
 use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
 use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
+use Padosoft\LaravelFlow\Contracts\OutboxRepository;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Contracts\RedactorAwareFlowStore;
+use Padosoft\LaravelFlow\Embedded\EmbeddedMode;
 use Padosoft\LaravelFlow\Events\FlowCompensated;
 use Padosoft\LaravelFlow\Events\FlowPaused;
 use Padosoft\LaravelFlow\Events\FlowStepCompleted;
@@ -64,7 +66,6 @@ use Padosoft\LaravelFlow\Models\FlowRunNodeRecord;
 use Padosoft\LaravelFlow\Models\FlowRunRecord;
 use Padosoft\LaravelFlow\Node\NodeRegistry;
 use Padosoft\LaravelFlow\Node\ProducesRunResponse;
-use Padosoft\LaravelFlow\Persistence\EloquentWebhookOutboxRepository;
 use Padosoft\LaravelFlow\Persistence\ErrorMessageRedactor;
 use Padosoft\LaravelFlow\Persistence\PayloadRedactorResolution;
 use Padosoft\LaravelFlow\Queue\QueueRetryPolicy;
@@ -736,6 +737,61 @@ class FlowEngine
     }
 
     /**
+     * Resume or reject a graph run paused on a host approval gate.
+     *
+     * Call this inside the host's decision transaction. Flow participates in
+     * that transaction, writes the node outcome, and re-enters the coordinator.
+     * `$approved` false fails the gate and compensates completed nodes.
+     *
+     * @param  array<string, mixed>  $payload
+     */
+    public function resumeFromHostGate(string $runId, string $nodeId, array $payload = [], bool $approved = true): FlowRun
+    {
+        $store = $this->storeForExecution(false);
+
+        if ($store === null) {
+            throw new FlowExecutionException('Resuming a host approval gate requires persistence to be enabled.');
+        }
+
+        $run = $store->transaction(function () use ($store, $runId, $nodeId, $payload, $approved): FlowRunRecord {
+            $record = $store->runs()->find($runId);
+
+            if (! $record instanceof FlowRunRecord) {
+                throw new FlowExecutionException(sprintf('Flow run [%s] was not found.', $runId));
+            }
+
+            $coordinator = $this->graphApprovalCoordinator();
+
+            return $approved
+                ? $coordinator->resume($record, $nodeId, $payload)
+                : $coordinator->reject($record, $nodeId, $payload);
+        });
+
+        if (! $run instanceof FlowRunRecord) {
+            throw new FlowExecutionException(sprintf('Flow run [%s] was not found.', $runId));
+        }
+
+        // CoordinatorJob is after-commit: re-read once the resume transaction
+        // has committed so a sync queue can finish advancement first.
+        $fresh = $store->runs()->find($runId);
+
+        return $this->flowRunFromRecord($fresh ?? $run, $store);
+    }
+
+    private function isEmbedded(): bool
+    {
+        $mode = $this->config['persistence']['mode'] ?? EmbeddedMode::OWNED;
+
+        if (! is_string($mode) || $mode === '') {
+            /** @var ConfigRepository $config */
+            $config = $this->container->make(ConfigRepository::class);
+            $mode = $config->get('laravel-flow.persistence.mode', EmbeddedMode::OWNED);
+        }
+
+        return is_string($mode) && strtolower($mode) === EmbeddedMode::EMBEDDED;
+    }
+
+    /**
      * Resume a persisted approval gate by the stored token HASH — the form a
      * companion dashboard holds (plain tokens are never recoverable from
      * storage). Byte-for-byte equivalent to `resume(plainToken)` for the same
@@ -811,8 +867,8 @@ class FlowEngine
             throw new FlowExecutionException('Webhook redelivery requires persistence to be enabled.');
         }
 
-        /** @var EloquentWebhookOutboxRepository $repository */
-        $repository = $this->container->make(EloquentWebhookOutboxRepository::class);
+        /** @var OutboxRepository $repository */
+        $repository = $this->container->make(OutboxRepository::class);
 
         try {
             return $repository->redeliver($outboxId);
@@ -1401,7 +1457,21 @@ class FlowEngine
                 throw $e;
             }
 
-            $result = $this->executeStep($step, $context);
+            if ($this->isEmbedded() && $store instanceof FlowStore) {
+                $result = $store->transaction(function () use ($step, $context, $store, $run, $sequence, $stepStartedAt, $redactor): FlowStepResult {
+                    $result = $this->executeStep($step, $context);
+                    $finishedAt = $this->now();
+                    $this->persistStepFinished($store, $run, $step, $sequence, $context, $result, $stepStartedAt, $finishedAt, $redactor);
+
+                    return $result;
+                });
+
+                if (! $result instanceof FlowStepResult) {
+                    throw new FlowExecutionException('Embedded step execution did not return a step result.');
+                }
+            } else {
+                $result = $this->executeStep($step, $context);
+            }
             $stepFinishedAt = $this->now();
             $run->recordStepResult($step->name, $result);
 
@@ -3779,8 +3849,8 @@ class FlowEngine
         ?int $maxAttempts = null,
         ?PayloadRedactor $redactor = null,
     ): void {
-        /** @var EloquentWebhookOutboxRepository $repository */
-        $repository = $this->container->make(EloquentWebhookOutboxRepository::class);
+        /** @var OutboxRepository $repository */
+        $repository = $this->container->make(OutboxRepository::class);
 
         $repository->createPending(
             event: $event,

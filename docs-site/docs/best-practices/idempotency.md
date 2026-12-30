@@ -5,6 +5,8 @@ description: Use correlation and idempotency keys safely.
 
 # Idempotency
 
+In embedded mode idempotency is unique per tenant, not across the whole `flow_runs` table. Jobs carry run id, domain id, and tenant; a re-run does not repeat a terminal node.
+
 Idempotency prevents repeated delivery from creating duplicated business effects. laravel-flow exposes execution options for correlation and idempotency metadata, and persisted successful step output can be reused during guarded scenarios.
 
 ## Run subject (who the run acts for)

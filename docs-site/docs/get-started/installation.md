@@ -27,7 +27,7 @@ The package auto-discovers `Padosoft\LaravelFlow\LaravelFlowServiceProvider` and
    php artisan migrate
    ```
 
-3. Keep persistence disabled until you want durable telemetry.
+3. Keep persistence disabled until you want durable telemetry. Leave `persistence.mode` at `owned` unless the host implements the embedded-mode contracts.
 
    ```php
    'persistence' => [

@@ -15,6 +15,7 @@ The public API is marked with `@api` in source and pinned by `tests/Contract/Pub
 - `Flow::dispatch($name, $input, $options = null)`
 - `Flow::resume($token, $payload, $actor)`
 - `Flow::reject($token, $payload, $actor)`
+- `Flow::resumeFromHostGate($runId, $nodeId, $payload, $approved)`
 
 ## Core classes
 

@@ -8,6 +8,7 @@ use Closure;
 use DateTimeImmutable;
 use Padosoft\LaravelFlow\Broadcasting\GraphProgressBroadcaster;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
+use Padosoft\LaravelFlow\Embedded\EmbeddedMode;
 use Padosoft\LaravelFlow\Exceptions\FlowLimitExceededException;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Executor\State\RunState;
@@ -354,6 +355,14 @@ final class GraphRunner
             $attributes['definition_checksum'] = $pin->checksum;
         }
 
+        if ($this->embedded()) {
+            $store->transaction(static function () use ($store, $attributes): void {
+                $store->runs()->create($attributes);
+            });
+
+            return;
+        }
+
         $store->runs()->create($attributes);
     }
 
@@ -499,6 +508,15 @@ final class GraphRunner
         }
 
         $store->runs()->update($runId, $attributes);
+    }
+
+    private function embedded(): bool
+    {
+        try {
+            return EmbeddedMode::isEmbedded();
+        } catch (\Throwable) {
+            return false;
+        }
     }
 
     private function generateId(): string

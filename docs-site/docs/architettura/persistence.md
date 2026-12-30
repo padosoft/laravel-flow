@@ -19,6 +19,10 @@ Dry-runs never persist run, step, or audit rows. This remains true even when per
 - `flow_approvals`: hashed one-time approval tokens and decisions.
 - `flow_webhook_outbox`: signed lifecycle delivery queue.
 
+## Embedded mode
+
+`persistence.mode=embedded` joins an already-open transaction on the store connection and lets the host own run state, approvals, and outbox. The owned store remains the default. See [Embedded mode](/guides/embedded-mode).
+
 ## Custom stores
 
 Implement `FlowStore` and repository contracts when the default Eloquent implementation is not enough. Implement `RedactorAwareFlowStore` if custom persistence needs the same execution-scoped `PayloadRedactor` used by the engine.

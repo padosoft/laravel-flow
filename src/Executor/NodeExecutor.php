@@ -10,15 +10,18 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Sleep;
 use Padosoft\LaravelFlow\ApprovalTokenManager;
 use Padosoft\LaravelFlow\Broadcasting\GraphProgressBroadcaster;
+use Padosoft\LaravelFlow\Contracts\ApprovalGateResolver;
 use Padosoft\LaravelFlow\Contracts\ApproverResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
+use Padosoft\LaravelFlow\Embedded\EmbeddedMode;
 use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
 use Padosoft\LaravelFlow\Executor\Attributes\Retry;
 use Padosoft\LaravelFlow\Executor\Nodes\ApprovalGateNode;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Graph\Connection;
 use Padosoft\LaravelFlow\Graph\GraphNode;
+use Padosoft\LaravelFlow\Node\DeclaresExternalEffects;
 use Padosoft\LaravelFlow\Node\DeclaresTimeout;
 use Padosoft\LaravelFlow\Node\FlowNodeHandler;
 use Padosoft\LaravelFlow\Node\NodeContext;
@@ -222,211 +225,271 @@ final class NodeExecutor
 
         $attempts = 0;
         $availableAt = null;
+        $external = $resolved->handler instanceof DeclaresExternalEffects;
+        $commitHandlerWithRow = $this->embedded() && $store !== null && ! $dryRun && ! $external;
 
-        while (true) {
-            $attemptStartedAt = ($this->clock)();
-            $attempts++;
-            $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $attemptStartedAt);
-
-            // A success/paused/skipped attempt, or an exhausted retry budget,
-            // is terminal. `Failed -> Running` retry re-entry stays inline.
-            if ($result->success || $result->paused || $result->dryRunSkipped) {
-                $state = $this->stateFor($result);
-
-                break;
-            }
-
-            if ($policy->isExhausted($attempts)) {
-                // Dead-letter only when a real retry budget (tries > 1) was
-                // exhausted; a single-attempt node that fails is just Failed.
-                $state = $policy->tries() > 1 && ! $result->error instanceof NodeTimeoutException
-                    ? NodeState::DeadLetter
-                    : $this->stateFor($result);
-
-                break;
-            }
-
-            // The delay before the Nth retry uses the Nth backoff entry: after
-            // $attempts failures the upcoming retry is number $attempts, so the
-            // first retry (list index 0) is backoffForAttempt($attempts).
-            $backoff = $policy->backoffForAttempt($attempts);
-            $availableAt = ($this->clock)()->modify("+{$backoff} seconds");
-
-            // A dry run must not delay the process (no executor-driven side
-            // effects); it still records the computed schedule.
-            if (! $dryRun) {
-                Sleep::for($backoff)->seconds();
-            }
-        }
-
-        $finishedAt = ($this->clock)();
-
-        // Branching (NodeResult::branch()): only a SUCCEEDED node can activate
-        // ports. Every activated port must be declared on the node (an
-        // undeclared key is a handler bug — fail it rather than silently kill
-        // a branch), and outputs of inactive ports are dropped so persisted
-        // rows, downstream routing and forensic replay all see the same map.
-        $activePorts = null;
-
-        if ($state === NodeState::Succeeded && $result->activePorts !== null) {
-            $undeclared = array_values(array_filter(
-                $result->activePorts,
-                static fn (string $port): bool => $definition->output($port) === null,
-            ));
-
-            if ($undeclared !== []) {
-                $result = NodeResult::failed(new FlowExecutionException(sprintf(
-                    'Node [%s] activated undeclared output port(s) [%s].',
-                    $node->id,
-                    implode(', ', $undeclared),
-                )));
-                $state = NodeState::Failed;
-            } else {
-                $activePorts = $result->activePorts;
-                $result = NodeResult::branch(
-                    array_intersect_key($result->outputs, array_flip($activePorts)),
-                    $activePorts,
-                    $result->businessImpact,
-                );
-            }
-        }
-
-        // Timed pause (NodeResult::pausedUntil()): the engine, not an external
-        // decision, resumes the node. Due already or a dry run -> complete now;
-        // queued -> stay Paused with a persisted resume time (a delayed job
-        // resumes it, no worker sleeps); synchronous -> sleep inline within the
-        // configured cap, otherwise fail with an actionable message.
-        $resumeAt = null;
-        $timed = false;
-
-        if ($state === NodeState::Paused && $result->resumeAt !== null) {
-            // Remember that this result was a timed pause even when it is converted
-            // to a success below: it must never reach the node cache (a hit would
-            // serve an immediate success, skipping the handler and the delay).
-            $timed = true;
-            $remaining = $result->resumeAt->getTimestamp() - ($this->clock)()->getTimestamp();
-
-            if ($dryRun || $remaining <= 0) {
-                $state = NodeState::Succeeded;
-                $result = NodeResult::success($result->outputs, $result->businessImpact);
-            } elseif ($queued) {
-                $resumeAt = $result->resumeAt;
-            } elseif ($remaining <= $this->maxInlineDelaySeconds) {
-                Sleep::for($remaining)->seconds();
-                // The node completes AFTER the wait, so its finish time and
-                // duration must include it (both were captured before the sleep).
-                $finishedAt = ($this->clock)();
-                $state = NodeState::Succeeded;
-                $result = NodeResult::success($result->outputs, $result->businessImpact);
-            } else {
-                $result = NodeResult::failed(new FlowExecutionException(sprintf(
-                    'Node [%s] must wait %d s, more than the %d s a synchronous run sleeps (laravel-flow.executor.max_inline_delay_seconds); run the graph queued (Flow::dispatchGraph) or raise the limit.',
-                    $node->id,
-                    $remaining,
-                    $this->maxInlineDelaySeconds,
-                )));
-                $state = NodeState::Failed;
-            }
-        }
-
-        // Approval token issuance is owned by the EXECUTOR, not the node —
-        // mirrors v1, where FlowEngine (not the ApprovalGate step) detects a
-        // paused ApprovalGate::class result and issues the token. Hash-only
-        // storage: the plain token returned here is never persisted, only
-        // available to this call's caller for the duration of this request.
-        // Issued BEFORE persist()/broadcast below: a NodeTransitioned(paused)
-        // listener may immediately query for the pending approval record, so
-        // the token must already exist by the time that event is observable —
-        // never announce a pause before the thing it is pausing FOR exists.
-        $issuedApprovalToken = null;
-        /** @var list<array{type: string, id: string}> $approvers */
-        $approvers = [];
-
-        if ($state === NodeState::Paused
-            && $this->approvalTokens !== null
-            && $store !== null
-            && $resolved->definition->handlerClass === ApprovalGateNode::class
-        ) {
-            try {
-                $approvers = $this->approverResolver?->approversFor($runId, $node->id, $node->config) ?? [];
-                $issuedApprovalToken = $this->approvalTokens->issue($runId, $node->id, [
-                    'definition_name' => $definitionName,
-                    'node_id' => $node->id,
-                ], $approvers);
-            } catch (Throwable $e) {
-                // The node itself already paused successfully — an
-                // approval-infrastructure failure must not fail it. Log only
-                // the exception CLASS and code — never the message, which for
-                // a QueryException embeds the SQL + bound params (the
-                // approval payload) — so a broken approval backend does not
-                // degrade invisibly, same discipline as the cache write below.
-                Log::warning('laravel-flow: approval token issuance failed; the node paused without an issuable token.', [
-                    'node_type' => $node->type,
-                    'exception' => $e::class,
-                    'code' => $e->getCode(),
-                ]);
-            }
-        }
-
-        $this->persist($store, $runId, $node, $sequence, $state, $dryRun, [
-            'handler' => $resolved->definition->handlerClass,
-            'attempts' => $attempts,
-            'inputs' => $routed->inputs,
-            'outputs' => $result->success ? $result->outputs : null,
-            'business_impact' => $result->businessImpact,
-            'error_class' => $result->error instanceof Throwable ? $result->error::class : null,
-            'error_message' => $this->redactErrorMessage($result->error?->getMessage()),
-            'dry_run_skipped' => $result->dryRunSkipped,
-            'available_at' => $availableAt,
-            'started_at' => $startedAt,
-            'finished_at' => $finishedAt,
-            'duration_ms' => $this->durationMs($startedAt, $finishedAt),
-            // Only a branching node writes the column, so every other row is
-            // byte-identical to before and an unmigrated database keeps working.
-            ...($activePorts !== null ? ['active_ports' => $activePorts] : []),
-            // Likewise only a timer pause writes resume_at.
-            ...($resumeAt !== null ? ['resume_at' => $resumeAt] : []),
-        ]);
-
-        // Announced after the paused row is durable (the token already exists).
-        if ($issuedApprovalToken !== null) {
-            $this->events?->approvalRequested($runId, $node->id, $approvers, $issuedApprovalToken->expiresAt);
-        }
-
-        // Populate the cache after a fresh success (redaction gate + skip-on-
-        // divergence enforced inside NodeCache::put()). Best-effort: a failed
-        // cache write must not fail a node whose handler already succeeded.
-        // A paused result carries `success === true` too (it awaits external
-        // input); its partial outputs must NEVER be cached, or a later hit would
-        // be served as a completed `succeeded`, silently skipping the pause.
-        // A branch result is never cached either: a cache hit replays outputs
-        // only, so it could not carry which ports were activated. Nor is a timed
-        // pause, even one already completed inline (see $timed above).
-        if ($contentHash !== null && $this->cache !== null && $definition->cacheable !== null && $result->success && ! $result->paused && $activePorts === null && ! $timed) {
-            try {
-                $this->cache->put($contentHash, $node->type, $result->outputs, $result->businessImpact, $definition->cacheable->ttl);
-            } catch (Throwable $e) {
-                // Optional optimization: a write failure never fails a node whose
-                // handler already succeeded, but log it (exception CLASS + code
-                // only — never the message, which for a QueryException embeds the
-                // SQL + bound params, i.e. the node payload) so a broken cache
-                // does not degrade invisibly.
-                Log::warning('laravel-flow: node cache write failed; the node succeeded without caching its output.', [
-                    'node_type' => $node->type,
-                    'exception' => $e::class,
-                    'code' => $e->getCode(),
-                ]);
-            }
-        }
-
-        return $this->finished(
+        $run = function () use (
             $runId,
+            $definitionName,
             $node,
+            $sequence,
+            $store,
+            $dryRun,
             $scope,
-            new NodeExecution($node->id, $state, $result->success ? $result->outputs : [], $result->error, $issuedApprovalToken, $activePorts, $resumeAt, $this->redactedOrNull($result->error?->getMessage())),
-            $attempts,
-            $this->durationMs($startedAt, $finishedAt),
-        );
+            $resolved,
+            $routed,
+            $definition,
+            $context,
+            $policy,
+            $startedAt,
+            $contentHash,
+            $queued,
+            $commitHandlerWithRow,
+            &$attempts,
+            &$availableAt,
+        ): NodeExecution {
+            while (true) {
+                $attemptStartedAt = ($this->clock)();
+                $attempts++;
+                if ($commitHandlerWithRow) {
+                    $result = $resolved->handler->execute($context);
+                } else {
+                    $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $attemptStartedAt);
+                }
+
+                // A success/paused/skipped attempt, or an exhausted retry budget,
+                // is terminal. `Failed -> Running` retry re-entry stays inline.
+                if ($result->success || $result->paused || $result->dryRunSkipped) {
+                    $state = $this->stateFor($result);
+
+                    break;
+                }
+
+                if ($policy->isExhausted($attempts)) {
+                    // Dead-letter only when a real retry budget (tries > 1) was
+                    // exhausted; a single-attempt node that fails is just Failed.
+                    $state = $policy->tries() > 1 && ! $result->error instanceof NodeTimeoutException
+                        ? NodeState::DeadLetter
+                        : $this->stateFor($result);
+
+                    break;
+                }
+
+                // The delay before the Nth retry uses the Nth backoff entry: after
+                // $attempts failures the upcoming retry is number $attempts, so the
+                // first retry (list index 0) is backoffForAttempt($attempts).
+                $backoff = $policy->backoffForAttempt($attempts);
+                $availableAt = ($this->clock)()->modify("+{$backoff} seconds");
+
+                // A dry run must not delay the process (no executor-driven side
+                // effects); it still records the computed schedule.
+                if (! $dryRun) {
+                    Sleep::for($backoff)->seconds();
+                }
+            }
+
+            $finishedAt = ($this->clock)();
+
+            // Branching (NodeResult::branch()): only a SUCCEEDED node can activate
+            // ports. Every activated port must be declared on the node (an
+            // undeclared key is a handler bug — fail it rather than silently kill
+            // a branch), and outputs of inactive ports are dropped so persisted
+            // rows, downstream routing and forensic replay all see the same map.
+            $activePorts = null;
+
+            if ($state === NodeState::Succeeded && $result->activePorts !== null) {
+                $undeclared = array_values(array_filter(
+                    $result->activePorts,
+                    static fn (string $port): bool => $definition->output($port) === null,
+                ));
+
+                if ($undeclared !== []) {
+                    $result = NodeResult::failed(new FlowExecutionException(sprintf(
+                        'Node [%s] activated undeclared output port(s) [%s].',
+                        $node->id,
+                        implode(', ', $undeclared),
+                    )));
+                    $state = NodeState::Failed;
+                } else {
+                    $activePorts = $result->activePorts;
+                    $result = NodeResult::branch(
+                        array_intersect_key($result->outputs, array_flip($activePorts)),
+                        $activePorts,
+                        $result->businessImpact,
+                    );
+                }
+            }
+
+            // Timed pause (NodeResult::pausedUntil()): the engine, not an external
+            // decision, resumes the node. Due already or a dry run -> complete now;
+            // queued -> stay Paused with a persisted resume time (a delayed job
+            // resumes it, no worker sleeps); synchronous -> sleep inline within the
+            // configured cap, otherwise fail with an actionable message.
+            $resumeAt = null;
+            $timed = false;
+
+            if ($state === NodeState::Paused && $result->resumeAt !== null) {
+                // Remember that this result was a timed pause even when it is converted
+                // to a success below: it must never reach the node cache (a hit would
+                // serve an immediate success, skipping the handler and the delay).
+                $timed = true;
+                $remaining = $result->resumeAt->getTimestamp() - ($this->clock)()->getTimestamp();
+
+                if ($dryRun || $remaining <= 0) {
+                    $state = NodeState::Succeeded;
+                    $result = NodeResult::success($result->outputs, $result->businessImpact);
+                } elseif ($queued) {
+                    $resumeAt = $result->resumeAt;
+                } elseif ($remaining <= $this->maxInlineDelaySeconds) {
+                    Sleep::for($remaining)->seconds();
+                    // The node completes AFTER the wait, so its finish time and
+                    // duration must include it (both were captured before the sleep).
+                    $finishedAt = ($this->clock)();
+                    $state = NodeState::Succeeded;
+                    $result = NodeResult::success($result->outputs, $result->businessImpact);
+                } else {
+                    $result = NodeResult::failed(new FlowExecutionException(sprintf(
+                        'Node [%s] must wait %d s, more than the %d s a synchronous run sleeps (laravel-flow.executor.max_inline_delay_seconds); run the graph queued (Flow::dispatchGraph) or raise the limit.',
+                        $node->id,
+                        $remaining,
+                        $this->maxInlineDelaySeconds,
+                    )));
+                    $state = NodeState::Failed;
+                }
+            }
+
+            // Approval token issuance is owned by the EXECUTOR, not the node —
+            // mirrors v1, where FlowEngine (not the ApprovalGate step) detects a
+            // paused ApprovalGate::class result and issues the token. Hash-only
+            // storage: the plain token returned here is never persisted, only
+            // available to this call's caller for the duration of this request.
+            // Issued BEFORE persist()/broadcast below: a NodeTransitioned(paused)
+            // listener may immediately query for the pending approval record, so
+            // the token must already exist by the time that event is observable —
+            // never announce a pause before the thing it is pausing FOR exists.
+            $issuedApprovalToken = null;
+            /** @var list<array{type: string, id: string}> $approvers */
+            $approvers = [];
+
+            if ($state === NodeState::Paused
+                && $store !== null
+                && $resolved->definition->handlerClass === ApprovalGateNode::class
+            ) {
+                if ($this->embedded() && $this->approvalGates() !== null) {
+                    $gate = $this->approvalGates()->resolve($node->type, $node->id, $node->config);
+                    $gateId = $gate->request($runId, $node->id, [
+                        'definition_name' => $definitionName,
+                        'node_id' => $node->id,
+                        'inputs' => $routed->inputs,
+                        'config' => $node->config,
+                    ]);
+                    $result = NodeResult::paused(['host_gate_id' => $gateId]);
+                } elseif ($this->approvalTokens !== null) {
+                    try {
+                        $approvers = $this->approverResolver?->approversFor($runId, $node->id, $node->config) ?? [];
+                        $issuedApprovalToken = $this->approvalTokens->issue($runId, $node->id, [
+                            'definition_name' => $definitionName,
+                            'node_id' => $node->id,
+                        ], $approvers);
+                    } catch (Throwable $e) {
+                        // The node itself already paused successfully — an
+                        // approval-infrastructure failure must not fail it. Log only
+                        // the exception CLASS and code — never the message, which for
+                        // a QueryException embeds the SQL + bound params (the
+                        // approval payload) — so a broken approval backend does not
+                        // degrade invisibly, same discipline as the cache write below.
+                        Log::warning('laravel-flow: approval token issuance failed; the node paused without an issuable token.', [
+                            'node_type' => $node->type,
+                            'exception' => $e::class,
+                            'code' => $e->getCode(),
+                        ]);
+                    }
+                }
+            }
+
+            $this->persist($store, $runId, $node, $sequence, $state, $dryRun, [
+                'handler' => $resolved->definition->handlerClass,
+                'attempts' => $attempts,
+                'inputs' => $routed->inputs,
+                'outputs' => $result->success ? $result->outputs : null,
+                'business_impact' => $result->businessImpact,
+                'error_class' => $result->error instanceof Throwable ? $result->error::class : null,
+                'error_message' => $this->redactErrorMessage($result->error?->getMessage()),
+                'dry_run_skipped' => $result->dryRunSkipped,
+                'available_at' => $availableAt,
+                'started_at' => $startedAt,
+                'finished_at' => $finishedAt,
+                'duration_ms' => $this->durationMs($startedAt, $finishedAt),
+                // Only a branching node writes the column, so every other row is
+                // byte-identical to before and an unmigrated database keeps working.
+                ...($activePorts !== null ? ['active_ports' => $activePorts] : []),
+                // Likewise only a timer pause writes resume_at.
+                ...($resumeAt !== null ? ['resume_at' => $resumeAt] : []),
+            ]);
+
+            // Announced after the paused row is durable (the token already exists).
+            if ($issuedApprovalToken !== null) {
+                $this->events?->approvalRequested($runId, $node->id, $approvers, $issuedApprovalToken->expiresAt);
+            }
+
+            // Populate the cache after a fresh success (redaction gate + skip-on-
+            // divergence enforced inside NodeCache::put()). Best-effort: a failed
+            // cache write must not fail a node whose handler already succeeded.
+            // A paused result carries `success === true` too (it awaits external
+            // input); its partial outputs must NEVER be cached, or a later hit would
+            // be served as a completed `succeeded`, silently skipping the pause.
+            // A branch result is never cached either: a cache hit replays outputs
+            // only, so it could not carry which ports were activated. Nor is a timed
+            // pause, even one already completed inline (see $timed above).
+            if ($contentHash !== null && $this->cache !== null && $definition->cacheable !== null && $result->success && ! $result->paused && $activePorts === null && ! $timed) {
+                try {
+                    $this->cache->put($contentHash, $node->type, $result->outputs, $result->businessImpact, $definition->cacheable->ttl);
+                } catch (Throwable $e) {
+                    // Optional optimization: a write failure never fails a node whose
+                    // handler already succeeded, but log it (exception CLASS + code
+                    // only — never the message, which for a QueryException embeds the
+                    // SQL + bound params, i.e. the node payload) so a broken cache
+                    // does not degrade invisibly.
+                    Log::warning('laravel-flow: node cache write failed; the node succeeded without caching its output.', [
+                        'node_type' => $node->type,
+                        'exception' => $e::class,
+                        'code' => $e->getCode(),
+                    ]);
+                }
+            }
+
+            return $this->finished(
+                $runId,
+                $node,
+                $scope,
+                new NodeExecution($node->id, $state, $result->success ? $result->outputs : [], $result->error, $issuedApprovalToken, $activePorts, $resumeAt, $this->redactedOrNull($result->error?->getMessage())),
+                $attempts,
+                $this->durationMs($startedAt, $finishedAt),
+            );
+        };
+
+        if ($commitHandlerWithRow && $store !== null) {
+            try {
+                return $store->transaction($run);
+            } catch (Throwable $e) {
+                $finishedAt = ($this->clock)();
+                $this->persist($store, $runId, $node, $sequence, NodeState::Failed, $dryRun, [
+                    'handler' => $resolved->definition->handlerClass,
+                    'attempts' => max(1, $attempts),
+                    'inputs' => $routed->inputs,
+                    'error_class' => $e::class,
+                    'error_message' => $this->redactErrorMessage($e->getMessage()),
+                    'dry_run_skipped' => false,
+                    'started_at' => $startedAt,
+                    'finished_at' => $finishedAt,
+                    'duration_ms' => $this->durationMs($startedAt, $finishedAt),
+                ]);
+
+                return $this->finished($runId, $node, $scope, new NodeExecution($node->id, NodeState::Failed, [], $e, errorMessage: $this->redactedOrNull($e->getMessage())), max(1, $attempts), $this->durationMs($startedAt, $finishedAt));
+            }
+        }
+
+        return $run();
     }
 
     /**
@@ -609,12 +672,20 @@ final class NodeExecutor
         // in depth on top of that, not the only thing preventing a broadcast
         // failure from rewinding executor state.
         if ($store !== null) {
-            $store->runNodes()->createOrUpdate($runId, $node->id, [
-                'node_type' => $node->type,
-                'sequence' => $sequence,
-                'status' => $state->value,
-                ...$attributes,
-            ]);
+            $write = static function () use ($store, $runId, $node, $sequence, $state, $attributes): void {
+                $store->runNodes()->createOrUpdate($runId, $node->id, [
+                    'node_type' => $node->type,
+                    'sequence' => $sequence,
+                    'status' => $state->value,
+                    ...$attributes,
+                ]);
+            };
+
+            if ($this->embedded()) {
+                $store->transaction($write);
+            } else {
+                $write();
+            }
         }
 
         // Broadcasting is decoupled from persistence: a run id/node id/state
@@ -632,5 +703,25 @@ final class NodeExecutor
     private function durationMs(DateTimeImmutable $startedAt, DateTimeImmutable $finishedAt): int
     {
         return (int) round(((float) $finishedAt->format('U.u') - (float) $startedAt->format('U.u')) * 1000);
+    }
+
+    private function embedded(): bool
+    {
+        try {
+            return EmbeddedMode::isEmbedded();
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    private function approvalGates(): ?ApprovalGateResolver
+    {
+        try {
+            $resolver = app(ApprovalGateResolver::class);
+
+            return $resolver instanceof ApprovalGateResolver ? $resolver : null;
+        } catch (Throwable) {
+            return null;
+        }
     }
 }

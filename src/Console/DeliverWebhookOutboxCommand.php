@@ -7,8 +7,7 @@ namespace Padosoft\LaravelFlow\Console;
 use DateTimeImmutable;
 use Illuminate\Console\Command;
 use Illuminate\Database\QueryException;
-use Padosoft\LaravelFlow\Models\FlowWebhookOutboxRecord;
-use Padosoft\LaravelFlow\Persistence\EloquentWebhookOutboxRepository;
+use Padosoft\LaravelFlow\Contracts\OutboxRepository;
 use Padosoft\LaravelFlow\WebhookDeliveryClient;
 use Padosoft\LaravelFlow\WebhookDeliveryResult;
 
@@ -30,7 +29,7 @@ final class DeliverWebhookOutboxCommand extends Command
     protected $description = 'Deliver pending webhook outbox rows.';
 
     public function __construct(
-        private readonly EloquentWebhookOutboxRepository $outbox,
+        private readonly OutboxRepository $outbox,
         private readonly WebhookDeliveryClient $client,
     ) {
         parent::__construct();
@@ -91,7 +90,7 @@ final class DeliverWebhookOutboxCommand extends Command
                 return self::FAILURE;
             }
 
-            if (! ($record instanceof FlowWebhookOutboxRecord)) {
+            if (! is_object($record)) {
                 break;
             }
 
@@ -121,22 +120,22 @@ final class DeliverWebhookOutboxCommand extends Command
         return self::SUCCESS;
     }
 
-    private function deliverRecord(FlowWebhookOutboxRecord $record, string $url): WebhookDeliveryResult
+    private function deliverRecord(object $record, string $url): WebhookDeliveryResult
     {
-        $attempts = max($record->attempts, 1);
-        $maxAttempts = max(1, $record->max_attempts);
-        $payload = is_array($record->payload) ? $record->payload : [];
+        $attempts = max((int) ($record->attempts ?? 1), 1);
+        $maxAttempts = max(1, (int) ($record->max_attempts ?? 3));
+        $payload = is_array($record->payload ?? null) ? $record->payload : [];
         $result = $this->client->deliver($url, $payload);
 
         if ($result->success) {
             $this->outbox->markDeliveryResult(
                 $record,
-                EloquentWebhookOutboxRepository::STATUS_DELIVERED,
+                OutboxRepository::STATUS_DELIVERED,
                 $attempts,
                 $this->now(),
             );
 
-            $this->info(sprintf('Delivered webhook outbox row [%d] for event [%s].', $record->id, $record->event));
+            $this->info(sprintf('Delivered webhook outbox row [%s] for event [%s].', (string) ($record->id ?? ''), (string) ($record->event ?? '')));
 
             return $result;
         }
@@ -144,21 +143,21 @@ final class DeliverWebhookOutboxCommand extends Command
         if ($attempts >= $maxAttempts) {
             $this->outbox->markDeliveryResult(
                 $record,
-                EloquentWebhookOutboxRepository::STATUS_FAILED,
+                OutboxRepository::STATUS_FAILED,
                 $attempts,
                 $this->now(),
                 null,
                 $result->error,
             );
 
-            $this->warn(sprintf('Webhook outbox row [%d] for event [%s] is marked failed after %d attempts.', $record->id, $record->event, $attempts));
+            $this->warn(sprintf('Webhook outbox row [%s] for event [%s] is marked failed after %d attempts.', (string) ($record->id ?? ''), (string) ($record->event ?? ''), $attempts));
 
             return $result;
         }
 
         $this->outbox->markDeliveryResult(
             $record,
-            EloquentWebhookOutboxRepository::STATUS_PENDING,
+            OutboxRepository::STATUS_PENDING,
             $attempts,
             $this->now(),
             $this->nextAvailableAt($attempts),
@@ -166,9 +165,9 @@ final class DeliverWebhookOutboxCommand extends Command
         );
 
         $this->warn(sprintf(
-            'Webhook outbox row [%d] for event [%s] failed (attempt %d/%d), retry scheduled.',
-            $record->id,
-            $record->event,
+            'Webhook outbox row [%s] for event [%s] failed (attempt %d/%d), retry scheduled.',
+            (string) ($record->id ?? ''),
+            (string) ($record->event ?? ''),
             $attempts,
             $maxAttempts,
         ));

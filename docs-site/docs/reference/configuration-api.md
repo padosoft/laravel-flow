@@ -8,6 +8,8 @@ description: Configuration key reference.
 | Key | Default | Notes |
 | --- | --- | --- |
 | `persistence.enabled` | `false` | Enables database persistence for non-dry-run executions. |
+| `persistence.mode` | `owned` | `owned` keeps the 3.1 store. `embedded` joins the host transaction. |
+| `persistence.tenant_key` | `org_id` | Tenant column stamped on Flow rows in embedded mode. |
 | `persistence.redaction.enabled` | `true` | Redacts configured keys before JSON payload storage. |
 | `persistence.retention.days` | `null` | Default retention window for `flow:prune`. |
 | `queue.lock_store` | `null` | Shared cache store for queue and approval locks. |

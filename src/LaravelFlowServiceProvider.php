@@ -30,6 +30,7 @@ use Padosoft\LaravelFlow\Console\ReplayFlowRunCommand;
 use Padosoft\LaravelFlow\Console\ResumeDueTimersCommand;
 use Padosoft\LaravelFlow\Console\TaintCommand;
 use Padosoft\LaravelFlow\Context\NullContextResolver;
+use Padosoft\LaravelFlow\Contracts\ApprovalGateResolver;
 use Padosoft\LaravelFlow\Contracts\ApprovalRepository;
 use Padosoft\LaravelFlow\Contracts\ApproverResolver;
 use Padosoft\LaravelFlow\Contracts\AuditRepository;
@@ -39,12 +40,19 @@ use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\NodeCacheRepository;
 use Padosoft\LaravelFlow\Contracts\NodeChildRepository;
+use Padosoft\LaravelFlow\Contracts\OutboxRepository;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Contracts\RunNodeRepository;
 use Padosoft\LaravelFlow\Contracts\RunRepository;
+use Padosoft\LaravelFlow\Contracts\TenantStamp;
 use Padosoft\LaravelFlow\Dashboard\Authorization\DashboardActionAuthorizer;
 use Padosoft\LaravelFlow\Dashboard\Authorization\DenyAllAuthorizer;
 use Padosoft\LaravelFlow\Dashboard\FlowDashboardReadModel;
+use Padosoft\LaravelFlow\Embedded\ArrayTenantStamp;
+use Padosoft\LaravelFlow\Embedded\EmbeddedMode;
+use Padosoft\LaravelFlow\Embedded\HostDelegatingApprovalRepository;
+use Padosoft\LaravelFlow\Embedded\MapApprovalGateResolver;
+use Padosoft\LaravelFlow\Embedded\NullTenantStamp;
 use Padosoft\LaravelFlow\Exceptions\FlowInputException;
 use Padosoft\LaravelFlow\Executor\Attributes\Retry;
 use Padosoft\LaravelFlow\Executor\ChildFlowRunner;
@@ -171,6 +179,8 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             return new EloquentFlowStore(
                 connection: $connection,
                 redactor: $app->make(ExecutionScopedPayloadRedactor::class),
+                reentrant: EmbeddedMode::isEmbedded($app->make(ConfigRepository::class)),
+                tenant: $app->make(TenantStamp::class),
             );
         });
 
@@ -192,12 +202,16 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         $this->app->singleton(EloquentWebhookOutboxRepository::class, function (Container $app): EloquentWebhookOutboxRepository {
             /** @var string|null $connection */
             $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
+            $embedded = EmbeddedMode::isEmbedded($app->make(ConfigRepository::class));
 
             return new EloquentWebhookOutboxRepository(
                 connection: $connection,
                 redactor: $app->make(ExecutionScopedPayloadRedactor::class),
+                tenant: $app->make(TenantStamp::class),
+                embedded: $embedded,
             );
         });
+        $this->app->singleton(OutboxRepository::class, fn (Container $app): OutboxRepository => $app->make(EloquentWebhookOutboxRepository::class));
         $this->app->singleton(WebhookDeliveryClient::class, function (Container $app): WebhookDeliveryClient {
             /** @var mixed $secret */
             $secret = $app->make(ConfigRepository::class)->get('laravel-flow.webhook.secret');
@@ -210,6 +224,10 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             );
         });
         $this->app->bind(ApprovalRepository::class, function (Container $app): ApprovalRepository {
+            if (EmbeddedMode::isEmbedded($app->make(ConfigRepository::class))) {
+                return new HostDelegatingApprovalRepository;
+            }
+
             /** @var string|null $connection */
             $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
 
@@ -217,6 +235,32 @@ final class LaravelFlowServiceProvider extends ServiceProvider
                 connection: $connection,
                 redactor: $app->make(ExecutionScopedPayloadRedactor::class),
             );
+        });
+        $this->app->singleton(TenantStamp::class, function (Container $app): TenantStamp {
+            if (! EmbeddedMode::isEmbedded($app->make(ConfigRepository::class))) {
+                return new NullTenantStamp;
+            }
+
+            return new ArrayTenantStamp(EmbeddedMode::tenantKey($app->make(ConfigRepository::class)));
+        });
+        $this->app->bind(ApprovalGateResolver::class, function (Container $app): ApprovalGateResolver {
+            $configured = $app->make(ConfigRepository::class)->get('laravel-flow.approval.gate_resolver');
+
+            if (is_string($configured) && $configured !== '') {
+                $resolver = $app->make($configured);
+
+                if (! $resolver instanceof ApprovalGateResolver) {
+                    throw new InvalidArgumentException(sprintf(
+                        'laravel-flow.approval.gate_resolver [%s] must implement %s.',
+                        $configured,
+                        ApprovalGateResolver::class,
+                    ));
+                }
+
+                return $resolver;
+            }
+
+            return new MapApprovalGateResolver([]);
         });
         $this->app->singleton(ApprovalTokenManager::class, function (Container $app): ApprovalTokenManager {
             /** @var mixed $ttlMinutes */
@@ -597,6 +641,8 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             __DIR__.'/../database/migrations/2026_12_12_000001_add_v3_columns_to_flow_runs.php' => $this->app->databasePath('migrations/2026_12_12_000001_add_v3_columns_to_flow_runs.php'),
             __DIR__.'/../database/migrations/2026_12_12_000002_add_approvers_to_flow_approvals.php' => $this->app->databasePath('migrations/2026_12_12_000002_add_approvers_to_flow_approvals.php'),
             __DIR__.'/../database/migrations/2026_12_12_000003_create_flow_run_daily_stats_table.php' => $this->app->databasePath('migrations/2026_12_12_000003_create_flow_run_daily_stats_table.php'),
+            __DIR__.'/../database/migrations/2026_12_30_000001_add_embedded_mode_columns.php' => $this->app->databasePath('migrations/2026_12_30_000001_add_embedded_mode_columns.php'),
+            __DIR__.'/../database/migrations/2026_12_30_000002_embedded_idempotency_per_tenant.php' => $this->app->databasePath('migrations/2026_12_30_000002_embedded_idempotency_per_tenant.php'),
         ], 'laravel-flow-migrations');
 
         $this->commands([

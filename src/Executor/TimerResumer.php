@@ -12,6 +12,7 @@ use Illuminate\Database\ConnectionResolverInterface;
 use Padosoft\LaravelFlow\Broadcasting\GraphProgressBroadcaster;
 use Padosoft\LaravelFlow\Contracts\ConditionalRunRepository;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
+use Padosoft\LaravelFlow\Contracts\LockableFlowStore;
 use Padosoft\LaravelFlow\Contracts\TimerRepository;
 use Padosoft\LaravelFlow\Executor\Jobs\CoordinatorJob;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
@@ -69,8 +70,8 @@ final class TimerResumer
         $sequence = 0;
         $nodeType = '';
 
-        $this->connection()->transaction(function () use ($timers, $runId, $nodeId, &$outcome, &$dispatch, &$announce, &$sequence, &$nodeType): void {
-            $this->connection()->table('flow_runs')->where('id', $runId)->lockForUpdate()->first();
+        $this->store->transaction(function () use ($timers, $runId, $nodeId, &$outcome, &$dispatch, &$announce, &$sequence, &$nodeType): void {
+            $this->lockRun($runId);
 
             $run = $this->store->runs()->find($runId);
 
@@ -167,6 +168,21 @@ final class TimerResumer
 
     private function connection(): ConnectionInterface
     {
-        return $this->connections->connection($this->connectionName);
+        $name = $this->store instanceof LockableFlowStore
+            ? $this->store->connectionName()
+            : $this->connectionName;
+
+        return $this->connections->connection($name);
+    }
+
+    private function lockRun(string $runId): void
+    {
+        if ($this->store instanceof LockableFlowStore) {
+            $this->store->lockRunForUpdate($runId);
+
+            return;
+        }
+
+        $this->connection()->table('flow_runs')->where('id', $runId)->lockForUpdate()->first();
     }
 }

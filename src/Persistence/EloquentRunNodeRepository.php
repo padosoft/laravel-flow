@@ -6,12 +6,15 @@ namespace Padosoft\LaravelFlow\Persistence;
 
 use DateTimeImmutable;
 use DateTimeInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\Schema;
 use Padosoft\LaravelFlow\Contracts\BranchAwareRunNodeRepository;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Contracts\RunNodeRepository;
+use Padosoft\LaravelFlow\Contracts\TenantStamp;
 use Padosoft\LaravelFlow\Contracts\TimerRepository;
+use Padosoft\LaravelFlow\Embedded\NullTenantStamp;
 use Padosoft\LaravelFlow\Exceptions\PersistenceUnavailableException;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Models\FlowRunNodeRecord;
@@ -31,9 +34,13 @@ final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, R
     /** A completed timer whose run made no progress for this long is re-driven by the sweeper. */
     private const STALLED_GRACE_SECONDS = 60;
 
+    private ?bool $hasTenantColumn = null;
+
     public function __construct(
         private readonly ?string $connection,
         private readonly PayloadRedactor $redactor,
+        private readonly TenantStamp $tenant = new NullTenantStamp,
+        private readonly bool $embedded = false,
     ) {}
 
     public function createOrUpdate(string $runId, string $nodeId, array $attributes): FlowRunNodeRecord
@@ -76,6 +83,7 @@ final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, R
         // guarantees the documented "null sorts before sequenced rows"
         // contract identically across every driver Laravel supports.
         $query = $this->newModel()->newQuery()->where('run_id', $runId);
+        $this->scopeTenant($query);
         $query->orderByRaw('CASE WHEN sequence IS NULL THEN 0 ELSE 1 END')
             ->orderBy('sequence')
             ->orderBy('id');
@@ -88,7 +96,10 @@ final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, R
         /** @var array<string, NodeState> $states */
         $states = [];
 
-        foreach ($this->newModel()->newQuery()->where('run_id', $runId)->get(['node_id', 'status']) as $row) {
+        $query = $this->newModel()->newQuery()->where('run_id', $runId);
+        $this->scopeTenant($query);
+
+        foreach ($query->get(['node_id', 'status']) as $row) {
             $states[(string) $row->node_id] = NodeState::from((string) $row->status);
         }
 
@@ -312,6 +323,31 @@ final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, R
         return $this->hasResumeAtColumn ??= Schema::connection($this->connection)->hasColumn('flow_run_nodes', 'resume_at');
     }
 
+    private function tenantColumnExists(): bool
+    {
+        return $this->hasTenantColumn ??= Schema::connection($this->connection)->hasColumn('flow_run_nodes', $this->tenant->tenantKey());
+    }
+
+    /**
+     * @param  Builder<FlowRunNodeRecord>  $query
+     */
+    private function scopeTenant(mixed $query): void
+    {
+        if (! $this->embedded || ! $this->tenantColumnExists()) {
+            return;
+        }
+
+        $tenantId = $this->tenant->tenantId();
+
+        if ($tenantId === null) {
+            $query->whereRaw('1 = 0');
+
+            return;
+        }
+
+        $query->where($this->tenant->tenantKey(), $tenantId);
+    }
+
     private function newModel(): FlowRunNodeRecord
     {
         return (new FlowRunNodeRecord)->setConnection($this->connection);
@@ -328,6 +364,10 @@ final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, R
         $attributes = $this->redact($attributes);
         $attributes['created_at'] ??= $timestamp;
         $attributes['updated_at'] = $timestamp;
+
+        if ($this->embedded && $this->tenantColumnExists() && $this->tenant->tenantId() !== null) {
+            $attributes[$this->tenant->tenantKey()] = $this->tenant->tenantId();
+        }
 
         $model->forceFill([
             'run_id' => $runId,

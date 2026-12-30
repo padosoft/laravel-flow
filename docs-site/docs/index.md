@@ -43,6 +43,7 @@ teammate can read at a glance.
   business impact, skips the rest, and writes **nothing** to the database.
 - **Roll back like a saga** — when step N fails, the engine walks completed steps N-1 → 1 calling each
   `compensateWith()` compensator, in reverse order by default.
+- **Embed in a host** — optional 3.2 embedded mode joins the host transaction so domain rows and node rows commit together.
 - **Govern and observe** — approval gates that pause/resume/reject runs, signed webhook outbox delivery,
   an event-driven and append-only audit trail, and headless dashboard read contracts.
 

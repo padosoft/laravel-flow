@@ -6,14 +6,18 @@ namespace Padosoft\LaravelFlow\Persistence;
 
 use DateTimeInterface;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\Schema;
 use InvalidArgumentException;
+use Padosoft\LaravelFlow\Contracts\OutboxRepository;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
+use Padosoft\LaravelFlow\Contracts\TenantStamp;
+use Padosoft\LaravelFlow\Embedded\NullTenantStamp;
 use Padosoft\LaravelFlow\Models\FlowWebhookOutboxRecord;
 
 /**
  * @internal
  */
-final class EloquentWebhookOutboxRepository
+final class EloquentWebhookOutboxRepository implements OutboxRepository
 {
     public const STATUS_PENDING = 'pending';
 
@@ -23,9 +27,15 @@ final class EloquentWebhookOutboxRepository
 
     public const STATUS_FAILED = 'failed';
 
+    private ?bool $hasLeaseEpochColumn = null;
+
+    private ?bool $hasTenantColumn = null;
+
     public function __construct(
         private readonly ?string $connection,
         private readonly ?PayloadRedactor $redactor = null,
+        private readonly TenantStamp $tenant = new NullTenantStamp,
+        private readonly bool $embedded = false,
     ) {}
 
     /**
@@ -41,7 +51,7 @@ final class EloquentWebhookOutboxRepository
         ?PayloadRedactor $redactor = null,
     ): FlowWebhookOutboxRecord {
         $model = $this->newModel();
-        $model->forceFill($this->redact([
+        $row = [
             'approval_id' => $approvalId,
             'attempts' => 0,
             'available_at' => $availableAt ?? $model->freshTimestamp(),
@@ -50,7 +60,17 @@ final class EloquentWebhookOutboxRepository
             'payload' => $payload === [] ? null : $payload,
             'run_id' => $runId,
             'status' => FlowWebhookOutboxRecord::STATUS_PENDING,
-        ], $redactor ?? $this->redactor))->save();
+        ];
+
+        if ($this->leaseEpochColumnExists()) {
+            $row['lease_epoch'] = 0;
+        }
+
+        if ($this->embedded && $this->tenantColumnExists() && $this->tenant->tenantId() !== null) {
+            $row[$this->tenant->tenantKey()] = $this->tenant->tenantId();
+        }
+
+        $model->forceFill($this->redact($row, $redactor ?? $this->redactor))->save();
 
         return $model->refresh();
     }
@@ -80,7 +100,23 @@ final class EloquentWebhookOutboxRepository
             return null;
         }
 
-        $updated = $this->newQuery()
+        $leaseOwner = bin2hex(random_bytes(16));
+        $nextEpoch = ((int) ($candidate->lease_epoch ?? 0)) + 1;
+        $leaseUntil = $this->nextLeaseAvailableAt($candidate->attempts + 1, $deliveryTimeoutSeconds);
+
+        $claim = [
+            'attempts' => $candidate->attempts + 1,
+            'status' => self::STATUS_DELIVERING,
+            'available_at' => $leaseUntil,
+            'updated_at' => $this->newModel()->freshTimestamp(),
+        ];
+
+        if ($this->leaseEpochColumnExists()) {
+            $claim['lease_epoch'] = $nextEpoch;
+            $claim['lease_owner'] = $leaseOwner;
+        }
+
+        $claimQuery = $this->newQuery()
             ->where('id', $candidate->id)
             ->where('attempts', $candidate->attempts)
             ->whereColumn('attempts', '<', 'max_attempts')
@@ -94,13 +130,16 @@ final class EloquentWebhookOutboxRepository
                     $query->where('status', self::STATUS_DELIVERING)
                         ->where('available_at', '<=', $now);
                 });
-            })
-            ->update([
-                'attempts' => $candidate->attempts + 1,
-                'status' => self::STATUS_DELIVERING,
-                'available_at' => $this->nextLeaseAvailableAt($candidate->attempts + 1, $deliveryTimeoutSeconds),
-                'updated_at' => $this->newModel()->freshTimestamp(),
-            ]);
+            });
+
+        if ($this->leaseEpochColumnExists()) {
+            $claimQuery->where(function (Builder $query) use ($candidate): void {
+                $query->where('lease_epoch', $candidate->lease_epoch ?? 0)
+                    ->orWhereNull('lease_epoch');
+            });
+        }
+
+        $updated = $claimQuery->update($claim);
 
         if ($updated !== 1) {
             return null;
@@ -115,13 +154,17 @@ final class EloquentWebhookOutboxRepository
     }
 
     public function markDeliveryResult(
-        FlowWebhookOutboxRecord $record,
+        object $record,
         string $status,
         int $attempts,
         DateTimeInterface $now,
         ?DateTimeInterface $nextAvailableAt = null,
         ?string $error = null,
     ): void {
+        if (! $record instanceof FlowWebhookOutboxRecord) {
+            throw new InvalidArgumentException('Eloquent webhook outbox completions require a FlowWebhookOutboxRecord.');
+        }
+
         if (! in_array($status, [self::STATUS_DELIVERED, self::STATUS_FAILED, self::STATUS_PENDING], true)) {
             throw new InvalidArgumentException(sprintf('Unsupported webhook outbox status [%s].', $status));
         }
@@ -143,11 +186,30 @@ final class EloquentWebhookOutboxRepository
             $payload['failed_at'] = $now;
         }
 
-        $this->newQuery()
+        $query = $this->newQuery()
             ->where('id', $record->id)
             ->where('status', self::STATUS_DELIVERING)
-            ->where('attempts', $attempts)
-            ->update($payload);
+            ->where('attempts', $attempts);
+
+        // Fencing: a completion is accepted only when epoch, possession and
+        // lease expiry still match the claim. Owned mode keeps the 3.1
+        // attempts compare; when the additive columns exist the epoch and
+        // owner are checked as well. Embedded mode always requires them.
+        if ($this->leaseEpochColumnExists()) {
+            $query->where('lease_epoch', (int) ($record->lease_epoch ?? 0));
+
+            if (is_string($record->lease_owner ?? null) && $record->lease_owner !== '') {
+                $query->where('lease_owner', $record->lease_owner);
+            }
+
+            if ($record->available_at !== null) {
+                $query->where('available_at', $record->available_at);
+            }
+
+            $query->where('available_at', '>', $now);
+        }
+
+        $query->update($payload);
     }
 
     /**
@@ -205,6 +267,16 @@ final class EloquentWebhookOutboxRepository
     private function newModel(): FlowWebhookOutboxRecord
     {
         return (new FlowWebhookOutboxRecord)->setConnection($this->connection);
+    }
+
+    private function leaseEpochColumnExists(): bool
+    {
+        return $this->hasLeaseEpochColumn ??= Schema::connection($this->connection)->hasColumn('flow_webhook_outbox', 'lease_epoch');
+    }
+
+    private function tenantColumnExists(): bool
+    {
+        return $this->hasTenantColumn ??= Schema::connection($this->connection)->hasColumn('flow_webhook_outbox', $this->tenant->tenantKey());
     }
 
     /**

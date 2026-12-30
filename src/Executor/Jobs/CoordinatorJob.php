@@ -10,6 +10,7 @@ use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Queue\ShouldQueueAfterCommit;
 use Illuminate\Queue\InteractsWithQueue;
 use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
+use Padosoft\LaravelFlow\Embedded\JobTenant;
 use Padosoft\LaravelFlow\Executor\NodeResolver;
 use Padosoft\LaravelFlow\Executor\QueueGraphCoordinator;
 use Padosoft\LaravelFlow\Graph\GraphDefinition;
@@ -48,7 +49,13 @@ final class CoordinatorJob implements ShouldQueueAfterCommit
         public int $lockRetrySeconds = 30,
         public array $executionContext = [],
         public array $metadata = [],
+        public ?string $domainId = null,
+        public ?string $tenantId = null,
     ) {
+        $this->domainId ??= isset($executionContext['domain_id']) && is_string($executionContext['domain_id']) ? $executionContext['domain_id'] : null;
+        $this->tenantId ??= isset($executionContext['tenant']) && is_string($executionContext['tenant'])
+            ? $executionContext['tenant']
+            : (isset($executionContext['org_id']) && is_string($executionContext['org_id']) ? $executionContext['org_id'] : null);
         if ($queue !== null) {
             $this->onQueue($queue);
         }
@@ -59,6 +66,7 @@ final class CoordinatorJob implements ShouldQueueAfterCommit
         // Restore the host context (tenant) BEFORE resolving anything that may
         // touch the database: the run row lives in the context's database.
         $context->restore($this->executionContext, function () use ($container): void {
+            JobTenant::activate($container, $this->executionContext, $this->tenantId);
             $this->advance($container->make(QueueGraphCoordinator::class), $container->make(BusDispatcher::class), $container->make(NodeResolver::class));
         });
     }
@@ -87,6 +95,8 @@ final class CoordinatorJob implements ShouldQueueAfterCommit
                     ownQueue: $ownQueue !== null,
                     maxFanOut: $decision->maxFanOut,
                     rootRunId: $decision->rootRunId,
+                    domainId: $this->domainId,
+                    tenantId: $this->tenantId,
                 ));
                 $dispatched++;
             }

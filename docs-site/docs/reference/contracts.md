@@ -21,3 +21,8 @@ Use contracts when replacing persistence, redaction, approval, or dashboard beha
 | `FlowDashboardReadModel` | Provides dashboard read queries. |
 | `DashboardActionAuthorizer` | Authorizes dashboard actions. |
 | `FlowTrigger` | Starts a run from an external signal (`fire()` → `Flow::dispatch()`). Implemented by the [laravel-flow-connect triggers](/guides/triggers). |
+| `LockableFlowStore` | Store connection name and `lockRunForUpdate()` for coordinator and timer locks. |
+| `OutboxRepository` | Lifecycle outbox; host publisher in embedded mode. |
+| `HostApprovalGate` | Host pause gate used by `flow.approval` in embedded mode. |
+| `ApprovalGateResolver` | Chooses a host gate per node. |
+| `TenantStamp` | Current tenant stamped on Flow rows in embedded mode. |

@@ -5,6 +5,8 @@ description: Approval gate operations.
 
 # Approvals
 
+In embedded mode `flow.approval` calls the host gate and pauses on the returned id. The host writes the decision and resumes with `Flow::resumeFromHostGate()`. Different nodes may resolve different gates. See [Embedded mode](/guides/embedded-mode).
+
 An approval gate pauses a persisted run, emits and persists `FlowPaused`, and issues a pending approval record when persistence is enabled.
 
 ```php

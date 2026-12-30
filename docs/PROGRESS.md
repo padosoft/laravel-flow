@@ -1,5 +1,9 @@
 # Progress
 
+## 2026-12-30 - Flow 3.2 third review fixes on PR #128
+
+The FlowStore-only fallback now commits the last handler attempt and the node row in one transaction, and refuses retry waits and inline timer sleeps. `NodeExecutor::withSleeper()` keeps the constructor signature stable. The timer sweeper checks `BYPASSRLS` on the system connection when PostgreSQL row security is active. Do not merge or tag from this handoff.
+
 ## 2026-12-30 - Flow 3.2 second review fixes on PR #128
 
 Head after the second independent review adds `embedded.system_connection` for timer sweeps under PostgreSQL RLS, refuses backoff and inline timer sleep while a host transaction is open, and routes local node units through `ManagesNodeTransactions`. Do not merge or tag from this handoff.

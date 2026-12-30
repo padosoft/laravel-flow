@@ -40,7 +40,7 @@ Point `default_storage` at the same connection as the domain. Do not open Flow t
 | `OutboxRepository` | Write the event in the change transaction. |
 | `ExecutionContextResolver` | `restore()` enters the tenant before any query. |
 | `TenantStamp` | Current tenant written on Flow rows when those tables stay in use. |
-| `ManagesNodeTransactions` | Optional. `beginNodeTransaction()`, `commitNodeTransaction()`, and `rollBackNodeTransaction()` keep a local node unit open while sleeps stay outside. A store that implements only `FlowStore` falls back to `transaction()`. |
+| `ManagesNodeTransactions` | Optional. `beginNodeTransaction()`, `commitNodeTransaction()`, `rollBackNodeTransaction()`, and `nodeTransactionLevel()` keep a local node unit open while sleeps stay outside. A store that implements only `FlowStore` writes the last attempt and the node row in one `transaction()`, and refuses retry waits and inline timer sleeps. |
 | `SystemRunLookup` | Required for a custom embedded store. `findForSystem()` loads a run for the timer sweeper without the tenant filter. |
 
 ## Transaction rules
@@ -52,6 +52,50 @@ Point `default_storage` at the same connection as the domain. Do not open Flow t
 5. A node that calls the network or a model implements `DeclaresExternalEffects`. Flow calls it with no open store transaction, then reopens and writes the node row. `AppliesExternalResult::apply()` runs in that reopened transaction.
 6. An open host transaction refuses the external call, a retry backoff greater than zero, and an inline timer sleep.
 7. `restore()` must not hold a transaction across that external call.
+
+## Host store sketch
+
+```php
+final class ProcessStore implements LockableFlowStore, ManagesNodeTransactions
+{
+    public function connectionName(): ?string { return 'tenant'; }
+
+    public function transaction(callable $callback): mixed
+    {
+        $connection = DB::connection('tenant');
+        if ($connection->transactionLevel() > 0) {
+            return $callback();
+        }
+
+        return $connection->transaction(fn () => $callback());
+    }
+
+    public function lockRunForUpdate(string $runId): ?object
+    {
+        return DB::connection('tenant')->table('processes')->where('id', $runId)->lockForUpdate()->first();
+    }
+
+    public function beginNodeTransaction(): void
+    {
+        DB::connection('tenant')->beginTransaction();
+    }
+
+    public function commitNodeTransaction(): void
+    {
+        DB::connection('tenant')->commit();
+    }
+
+    public function rollBackNodeTransaction(): void
+    {
+        DB::connection('tenant')->rollBack();
+    }
+
+    public function nodeTransactionLevel(): int
+    {
+        return DB::connection('tenant')->transactionLevel();
+    }
+}
+```
 
 ## Pause and resume
 

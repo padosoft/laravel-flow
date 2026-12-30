@@ -41,7 +41,7 @@ Bind `FlowStore`, `ApprovalRepository`, `OutboxRepository`, and `TenantStamp` wh
 5. A node that calls the network or a model implements `Node\DeclaresExternalEffects`. Flow runs the handler with no open store transaction, then reopens a transaction and writes the node row. If the handler implements `Node\AppliesExternalResult`, `apply()` runs in that same reopened transaction.
 6. Retry backoff and inline timer sleep run outside the node transaction.
 7. If the host transaction is already open, Flow refuses a `DeclaresExternalEffects` node, a retry backoff greater than zero, and an inline timer sleep.
-8. Node units go through `ManagesNodeTransactions` when the store implements it. A store that implements only `FlowStore` falls back to `FlowStore::transaction()` for each attempt and for the node-row write. Sleeps stay outside those callbacks.
+8. Node units go through `ManagesNodeTransactions` when the store implements it. A store that implements only `FlowStore` writes the last handler attempt and the node row inside one `FlowStore::transaction()`. That fallback refuses a retry wait and an inline timer sleep; those waits need `ManagesNodeTransactions`.
 9. `ExecutionContextResolver::restore()` must enter the tenant before any query. It must not hold a transaction across an external call.
 
 ## Host gates
@@ -80,6 +80,26 @@ final class ProcessStore implements LockableFlowStore, ManagesNodeTransactions
     public function lockRunForUpdate(string $runId): ?object
     {
         return DB::connection('tenant')->table('processes')->where('id', $runId)->lockForUpdate()->first();
+    }
+
+    public function beginNodeTransaction(): void
+    {
+        DB::connection('tenant')->beginTransaction();
+    }
+
+    public function commitNodeTransaction(): void
+    {
+        DB::connection('tenant')->commit();
+    }
+
+    public function rollBackNodeTransaction(): void
+    {
+        DB::connection('tenant')->rollBack();
+    }
+
+    public function nodeTransactionLevel(): int
+    {
+        return DB::connection('tenant')->transactionLevel();
     }
 
     // runs(), runNodes(), audit() map onto host tables.

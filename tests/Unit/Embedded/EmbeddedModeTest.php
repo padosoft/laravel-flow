@@ -43,11 +43,14 @@ use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\DomainWriteNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\ExternalApplyNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\ExternalCallNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\ExternalLinearHandler;
+use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\FailingExternalApplyNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\FlakyThenSucceedsNode;
+use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\FlowStoreOnly;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\HostContextResolver;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\HostOutbox;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\RecordingHostGate;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\SlowNode;
+use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\StoreWithoutSystemLookup;
 use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\CompensatableRecordingNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\FailingGraphNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\JsonEmitNode;
@@ -78,6 +81,7 @@ final class EmbeddedModeTest extends PersistenceTestCase
             FlakyThenSucceedsNode::class,
             SlowNode::class,
             ExternalApplyNode::class,
+            FailingExternalApplyNode::class,
             BackoffProbeNode::class,
             TimerNode::class,
         ]);
@@ -95,6 +99,7 @@ final class EmbeddedModeTest extends PersistenceTestCase
         ExternalCallNode::$sawOpenTransaction = false;
         ExternalApplyNode::$calledInsideTransaction = false;
         ExternalApplyNode::$appliedInsideTransaction = false;
+        FailingExternalApplyNode::$applied = false;
         ExternalLinearHandler::$sawOpenTransaction = false;
         BackoffProbeNode::$invocations = 0;
         BackoffProbeNode::$transactionLevels = [];
@@ -651,6 +656,61 @@ final class EmbeddedModeTest extends PersistenceTestCase
         $this->assertSame(NodeState::Succeeded->value, FlowRunNodeRecord::query()->where('node_id', 'answer')->value('status'));
     }
 
+    public function test_flow_store_fallback_commits_handler_and_node_row_together(): void
+    {
+        $inner = $this->app->make(FlowStore::class);
+        $store = new FlowStoreOnly($inner);
+        $this->app->instance(FlowStore::class, $store);
+        $this->app->forgetInstance(FlowEngine::class);
+
+        $result = $this->engine()->runGraph($this->writeGraph(), []);
+
+        $this->assertSame(RunState::Succeeded, $result->state);
+        $this->assertGreaterThan(0, $store->transactions);
+        $this->assertSame(1, DB::table('host_processes')->count());
+        $this->assertSame(NodeState::Succeeded->value, FlowRunNodeRecord::query()->where('node_id', 'write')->value('status'));
+
+        DomainWriteNode::$invocations = 0;
+        DB::table('host_processes')->delete();
+        FlowRunRecord::query()->delete();
+        FlowRunNodeRecord::query()->delete();
+
+        $crash = new GraphDefinition([new GraphNode('boom', 'test.crash-after-write')], []);
+        $failed = $this->engine()->runGraph($crash, []);
+
+        $this->assertSame(RunState::Failed, $failed->state);
+        $this->assertSame(0, DB::table('host_processes')->count());
+        $this->assertNotSame(NodeState::Succeeded->value, FlowRunNodeRecord::query()->where('node_id', 'boom')->value('status'));
+    }
+
+    public function test_flow_store_fallback_refuses_retry_backoff(): void
+    {
+        $this->app->instance(FlowStore::class, new FlowStoreOnly($this->app->make(FlowStore::class)));
+        $this->app->forgetInstance(FlowEngine::class);
+
+        $this->expectException(FlowExecutionException::class);
+        $this->expectExceptionMessage('ManagesNodeTransactions');
+
+        $this->engine()->runGraph(new GraphDefinition([new GraphNode('probe', 'test.backoff-probe')], []), []);
+    }
+
+    public function test_apply_is_not_called_after_a_failed_external_call(): void
+    {
+        $result = $this->engine()->runGraph(new GraphDefinition([new GraphNode('ext', 'test.external-apply-fail')], []), []);
+
+        $this->assertSame(RunState::Failed, $result->state);
+        $this->assertFalse(FailingExternalApplyNode::$applied);
+    }
+
+    public function test_embedded_timer_sweep_requires_system_run_lookup(): void
+    {
+        $this->app->instance(FlowStore::class, new StoreWithoutSystemLookup($this->app->make(FlowStore::class)));
+
+        $this->artisan('flow:resume-due-timers')
+            ->expectsOutputToContain('SystemRunLookup')
+            ->assertExitCode(1);
+    }
+
     public function test_missing_tenant_column_fails_closed(): void
     {
         Schema::table('flow_runs', function (Blueprint $table): void {
@@ -668,9 +728,7 @@ final class EmbeddedModeTest extends PersistenceTestCase
      */
     private function bindSleeper(callable $sleeper): void
     {
-        $executor = $this->app->make(NodeExecutor::class);
-        $property = new \ReflectionProperty($executor, 'sleeper');
-        $property->setValue($executor, $sleeper(...));
+        $this->app->make(NodeExecutor::class)->withSleeper($sleeper(...));
     }
 
     private function engine(): FlowEngine

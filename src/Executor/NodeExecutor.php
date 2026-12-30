@@ -76,10 +76,24 @@ final class NodeExecutor
         private readonly bool $preemptiveTimeouts = true,
         private readonly ?GraphEvents $events = null,
         private readonly ?ApproverResolver $approverResolver = null,
-        // Optional sleeper used by tests to observe the transaction level at
-        // the moment a retry backoff or an inline timer wait runs.
-        private ?Closure $sleeper = null,
     ) {}
+
+    /** @var Closure(int): void|null */
+    private ?Closure $sleeper = null;
+
+    /**
+     * Optional sleeper used by tests to observe execution at the moment a
+     * retry backoff or an inline timer wait runs. Not a constructor argument,
+     * so the positional signature stays stable.
+     *
+     * @param  Closure(int): void  $sleeper
+     */
+    public function withSleeper(Closure $sleeper): self
+    {
+        $this->sleeper = $sleeper;
+
+        return $this;
+    }
 
     /**
      * Sanitize an exception/violation message the SAME way v1 does
@@ -235,6 +249,7 @@ final class NodeExecutor
         $availableAt = null;
         $external = $resolved->handler instanceof DeclaresExternalEffects;
         $commitHandlerWithRow = $this->embedded() && $store !== null && ! $dryRun && ! $external;
+        $flowStoreFallback = $commitHandlerWithRow && ! $store instanceof ManagesNodeTransactions;
         $heldTransaction = false;
         $hostTransactionOpen = $this->embedded() && ! $dryRun && $this->storeTransactionLevel($store) > 0;
 
@@ -259,6 +274,7 @@ final class NodeExecutor
             $contentHash,
             $queued,
             $commitHandlerWithRow,
+            $flowStoreFallback,
             $external,
             $hostTransactionOpen,
             &$attempts,
@@ -277,7 +293,7 @@ final class NodeExecutor
                         $this->rollBackStoreTransaction($store);
                         $heldTransaction = false;
                     }
-                } elseif ($commitHandlerWithRow && $store !== null) {
+                } elseif ($flowStoreFallback && $store !== null) {
                     try {
                         $result = $store->transaction(function () use ($resolved, $context, $policy, $attemptStartedAt): NodeResult {
                             $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $attemptStartedAt);
@@ -326,6 +342,10 @@ final class NodeExecutor
                 // A dry run must not delay the process (no executor-driven side
                 // effects); it still records the computed schedule.
                 if (! $dryRun) {
+                    if ($flowStoreFallback && $backoff > 0) {
+                        throw new FlowExecutionException('A FlowStore-only embedded store cannot wait before a retry. Implement ManagesNodeTransactions to keep retry backoff outside the node transaction.');
+                    }
+
                     if ($hostTransactionOpen && $backoff > 0) {
                         throw new FlowExecutionException('A retry backoff cannot sleep while the host transaction is open. Close the host transaction, then retry the node.');
                     }
@@ -387,6 +407,10 @@ final class NodeExecutor
                 } elseif ($queued) {
                     $resumeAt = $result->resumeAt;
                 } elseif ($remaining <= $this->maxInlineDelaySeconds) {
+                    if ($flowStoreFallback) {
+                        throw new FlowExecutionException('A FlowStore-only embedded store cannot sleep inline for a timer. Implement ManagesNodeTransactions, or run the graph queued.');
+                    }
+
                     if ($hostTransactionOpen) {
                         throw new FlowExecutionException('An inline timer sleep cannot run while the host transaction is open. Close the host transaction, or run the graph queued.');
                     }
@@ -548,6 +572,16 @@ final class NodeExecutor
         };
 
         try {
+            if ($flowStoreFallback && $store !== null) {
+                $execution = $store->transaction($run);
+
+                if (! $execution instanceof NodeExecution) {
+                    throw new FlowExecutionException('Embedded node execution did not return a node execution.');
+                }
+
+                return $execution;
+            }
+
             return $run();
         } catch (Throwable $e) {
             if ($heldTransaction && $store !== null) {

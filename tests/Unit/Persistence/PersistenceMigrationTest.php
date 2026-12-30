@@ -430,6 +430,16 @@ final class PersistenceMigrationTest extends PersistenceTestCase
         $this->assertFalse(Schema::hasColumn('flow_runs', 'definition_checksum'));
     }
 
+    public function test_embedded_idempotency_down_is_safe_when_up_changed_nothing(): void
+    {
+        $this->migrateFlowTables();
+        $migration = require __DIR__.'/../../../database/migrations/2026_12_30_000002_embedded_idempotency_per_tenant.php';
+
+        $migration->down();
+
+        $this->assertTrue(Schema::hasTable('flow_runs'));
+    }
+
     public function test_embedded_column_migration_down_keeps_a_preexisting_tenant_column(): void
     {
         $this->migrateFlowTables();

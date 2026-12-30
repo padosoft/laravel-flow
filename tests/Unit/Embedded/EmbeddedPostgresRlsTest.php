@@ -54,6 +54,18 @@ final class EmbeddedPostgresRlsTest extends PersistenceTestCase
         $app['config']->set('laravel-flow.default_storage', 'pgsql_flow');
         $app['config']->set('queue.default', 'sync');
         $app['config']->set('laravel-flow.nodes.handlers', [DomainWriteNode::class, TimerNode::class]);
+        $app['config']->set('database.connections.pgsql_nobypass', [
+            'driver' => 'pgsql',
+            'host' => getenv('LARAVEL_FLOW_PGSQL_HOST') ?: '127.0.0.1',
+            'port' => getenv('LARAVEL_FLOW_PGSQL_PORT') ?: '5432',
+            'database' => getenv('LARAVEL_FLOW_PGSQL_DATABASE') ?: 'flow_test',
+            'username' => 'flow_nobypass',
+            'password' => 'flow_nobypass',
+            'charset' => 'utf8',
+            'prefix' => '',
+            'search_path' => 'public',
+            'sslmode' => 'prefer',
+        ]);
         $app['config']->set('database.connections.pgsql_system', [
             'driver' => 'pgsql',
             'host' => getenv('LARAVEL_FLOW_PGSQL_HOST') ?: '127.0.0.1',
@@ -245,6 +257,30 @@ final class EmbeddedPostgresRlsTest extends PersistenceTestCase
         $this->assertSame(1, TimerNode::$executions);
     }
 
+    public function test_timer_sweeper_fails_when_system_connection_role_cannot_bypass_rls(): void
+    {
+        $this->ensureSystemRole();
+        $this->ensureNonBypassRole();
+        $this->grantSystemRole();
+        $this->grantNonBypassRole();
+
+        $pdo = DB::connection('pgsql_flow')->getPdo();
+
+        foreach (['flow_runs', 'flow_run_nodes'] as $table) {
+            $pdo->exec('ALTER TABLE '.$table.' ENABLE ROW LEVEL SECURITY');
+            $pdo->exec('ALTER TABLE '.$table.' FORCE ROW LEVEL SECURITY');
+            $pdo->exec('DROP POLICY IF EXISTS '.$table.'_org ON '.$table);
+            $pdo->exec("CREATE POLICY {$table}_org ON {$table} USING (org_id = current_setting('app.org_id', true))");
+        }
+
+        $this->app['config']->set('laravel-flow.embedded.system_connection', 'pgsql_nobypass');
+        $this->app->forgetInstance(FlowStore::class);
+
+        $this->artisan('flow:resume-due-timers --sync')
+            ->expectsOutputToContain('BYPASSRLS')
+            ->assertExitCode(1);
+    }
+
     private function ensureSystemRole(): void
     {
         $admin = new \PDO(
@@ -260,6 +296,30 @@ final class EmbeddedPostgresRlsTest extends PersistenceTestCase
         $admin->exec("DO \$\$ BEGIN CREATE ROLE flow_system LOGIN PASSWORD 'flow_system' NOSUPERUSER BYPASSRLS; EXCEPTION WHEN duplicate_object THEN NULL; END \$\$;");
         $admin->exec('GRANT CONNECT ON DATABASE flow_test TO flow_system');
         $admin->exec('GRANT USAGE ON SCHEMA public TO flow_system');
+    }
+
+    private function ensureNonBypassRole(): void
+    {
+        $admin = new \PDO(
+            sprintf(
+                'pgsql:host=%s;port=%s;dbname=%s',
+                getenv('LARAVEL_FLOW_PGSQL_HOST') ?: '127.0.0.1',
+                getenv('LARAVEL_FLOW_PGSQL_PORT') ?: '5432',
+                getenv('LARAVEL_FLOW_PGSQL_DATABASE') ?: 'flow_test',
+            ),
+            getenv('LARAVEL_FLOW_PGSQL_ADMIN_USERNAME') ?: 'flow',
+            getenv('LARAVEL_FLOW_PGSQL_ADMIN_PASSWORD') ?: 'flow',
+        );
+        $admin->exec("DO \$\$ BEGIN CREATE ROLE flow_nobypass LOGIN PASSWORD 'flow_nobypass' NOSUPERUSER NOBYPASSRLS; EXCEPTION WHEN duplicate_object THEN NULL; END \$\$;");
+        $admin->exec('GRANT CONNECT ON DATABASE flow_test TO flow_nobypass');
+        $admin->exec('GRANT USAGE ON SCHEMA public TO flow_nobypass');
+    }
+
+    private function grantNonBypassRole(): void
+    {
+        foreach (['flow_runs', 'flow_run_nodes'] as $table) {
+            DB::connection('pgsql_flow')->statement('GRANT SELECT ON TABLE '.$table.' TO flow_nobypass');
+        }
     }
 
     private function grantSystemRole(): void

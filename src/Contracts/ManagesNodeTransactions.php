@@ -14,8 +14,9 @@ namespace Padosoft\LaravelFlow\Contracts;
  * itself.
  *
  * A store that implements only {@see FlowStore} keeps working: the executor
- * falls back to {@see FlowStore::transaction()} for each attempt and for the
- * final node-row write, and still keeps sleeps outside those callbacks.
+ * runs the last handler attempt and the node-row write inside one
+ * {@see FlowStore::transaction()}. That fallback refuses a retry wait and an
+ * inline timer sleep; those waits need this contract.
  *
  * @api
  */

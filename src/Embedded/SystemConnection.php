@@ -54,16 +54,35 @@ final class SystemConnection
             return;
         }
 
-        if (self::name($config) !== null) {
-            return;
-        }
-
         if (! self::rowSecurityRequiresSystemConnection($storeConnection)) {
             return;
         }
 
-        throw new PersistenceUnavailableException(
-            'Embedded timer sweep cannot see rows under PostgreSQL row security without laravel-flow.embedded.system_connection. Configure a Laravel connection whose role has BYPASSRLS.',
-        );
+        $system = self::name($config);
+
+        if ($system === null) {
+            throw new PersistenceUnavailableException(
+                'Embedded timer sweep cannot see rows under PostgreSQL row security without laravel-flow.embedded.system_connection. Configure a Laravel connection whose role has BYPASSRLS.',
+            );
+        }
+
+        if (! self::roleBypassesRowSecurity($system)) {
+            throw new PersistenceUnavailableException(
+                'laravel-flow.embedded.system_connection must use a PostgreSQL role with BYPASSRLS.',
+            );
+        }
+    }
+
+    public static function roleBypassesRowSecurity(string $connection): bool
+    {
+        $db = DB::connection($connection);
+
+        if ($db->getDriverName() !== 'pgsql') {
+            return true;
+        }
+
+        $row = $db->selectOne('select rolbypassrls, rolsuper from pg_roles where rolname = current_user');
+
+        return (bool) ($row->rolbypassrls ?? false) || (bool) ($row->rolsuper ?? false);
     }
 }

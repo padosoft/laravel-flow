@@ -18,6 +18,8 @@ Additive embedded mode. The owned Eloquent store remains the default and keeps t
 - **Host contracts**: `LockableFlowStore`, `ManagesNodeTransactions`, `SystemRunLookup`, `OutboxRepository`, `HostApprovalGate`, `ApprovalGateResolver`, `TenantStamp`. `flow.approval` in embedded mode calls the host gate and pauses on the returned id. `FlowEngine::resumeFromHostGate()` resumes inside the host decision transaction.
 - **Timer sweep under RLS**: `embedded.system_connection` is an optional Laravel connection whose role has `BYPASSRLS`. `dueTimers()` and `findForSystem()` use it. Embedded mode with row security and no system connection makes `flow:resume-due-timers` fail explicitly.
 - **Host transaction sleeps**: an open host transaction refuses a retry backoff greater than zero and an inline timer sleep.
+- **FlowStore-only fallback**: a store that implements only `FlowStore` commits the last handler attempt and the node row in one `transaction()`. Retry waits and inline timer sleeps require `ManagesNodeTransactions`.
+- **System connection role**: when PostgreSQL row security is active, `embedded.system_connection` must use a role with `BYPASSRLS`.
 - **Outbox fencing**: additive nullable `lease_epoch` and `lease_owner` on `flow_webhook_outbox`. Fencing applies only in embedded mode. Owned mode keeps the 3.1 `attempts` compare even when those columns exist.
 - **Tenant stamp**: configurable `persistence.tenant_key` (default `org_id`) written on Flow rows in embedded mode. A missing tenant column raises `PersistenceUnavailableException`. Jobs carry run id, domain id, and tenant. Idempotency is unique per tenant only after `laravel-flow-embedded-migrations`.
 - Coordinator and timer locks go through `LockableFlowStore` on the store connection.

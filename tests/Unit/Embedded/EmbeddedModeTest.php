@@ -32,9 +32,11 @@ use Padosoft\LaravelFlow\Persistence\EloquentWebhookOutboxRepository;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\CrashAfterDomainWriteNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\DomainWriteNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\ExternalCallNode;
+use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\FlakyThenSucceedsNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\HostContextResolver;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\HostOutbox;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\RecordingHostGate;
+use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\SlowNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\CompensatableRecordingNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\FailingGraphNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\JsonEmitNode;
@@ -61,6 +63,8 @@ final class EmbeddedModeTest extends PersistenceTestCase
             JsonEmitNode::class,
             FailingGraphNode::class,
             CompensatableRecordingNode::class,
+            FlakyThenSucceedsNode::class,
+            SlowNode::class,
         ]);
     }
 
@@ -71,6 +75,7 @@ final class EmbeddedModeTest extends PersistenceTestCase
         $this->createHostTables();
 
         DomainWriteNode::$invocations = 0;
+        FlakyThenSucceedsNode::$invocations = 0;
         ExternalCallNode::$sawOpenTransaction = false;
         RecordingHostGate::$requests = [];
         CompensatableRecordingNode::reset();
@@ -124,8 +129,7 @@ final class EmbeddedModeTest extends PersistenceTestCase
         $connection->beginTransaction();
         $level = $connection->transactionLevel();
 
-        $store->transaction(function () use ($connection, $level): void {
-            $this->assertSame($level, $connection->transactionLevel());
+        $store->transaction(function (): void {
             DB::table('host_processes')->insert(['id' => 'p1', 'status' => 'open', 'org_id' => 'org-a']);
         });
 
@@ -146,6 +150,69 @@ final class EmbeddedModeTest extends PersistenceTestCase
         $this->assertSame(RunState::Failed, $result->state);
         $this->assertSame(0, DB::table('host_processes')->count());
         $this->assertSame(NodeState::Failed->value, FlowRunNodeRecord::query()->where('node_id', 'boom')->value('status'));
+    }
+
+    public function test_throwing_handler_inside_a_host_transaction_rolls_back_the_domain_write(): void
+    {
+        $graph = new GraphDefinition(
+            [new GraphNode('boom', 'test.crash-after-write')],
+            [],
+        );
+
+        DB::connection('testing')->transaction(function () use ($graph): void {
+            $result = $this->engine()->runGraph($graph, []);
+            $this->assertSame(RunState::Failed, $result->state);
+            $this->assertSame(0, DB::table('host_processes')->count());
+        });
+
+        $this->assertSame(0, DB::table('host_processes')->count());
+        $this->assertSame(NodeState::Failed->value, FlowRunNodeRecord::query()->where('node_id', 'boom')->value('status'));
+    }
+
+    public function test_duplicate_host_gate_decision_does_not_rewrite_a_consumed_gate(): void
+    {
+        $this->bindGates();
+
+        $graph = new GraphDefinition(
+            [
+                new GraphNode('gate', 'flow.approval', ['approval_gate' => 'proposals']),
+                new GraphNode('after', 'test.jsonemit'),
+            ],
+            [new Connection('gate', 'out', 'after', 'in')],
+        );
+
+        $paused = $this->engine()->runGraph($graph, []);
+        $this->engine()->resumeFromHostGate($paused->runId, 'gate', ['ok' => true], true);
+        $again = $this->engine()->resumeFromHostGate($paused->runId, 'gate', ['ok' => false], false);
+
+        $this->assertSame('succeeded', $again->status);
+        $this->assertSame(NodeState::Succeeded->value, FlowRunNodeRecord::query()->where('run_id', $paused->runId)->where('node_id', 'gate')->value('status'));
+    }
+
+    public function test_embedded_handler_retries_after_a_transient_throw(): void
+    {
+        $graph = new GraphDefinition(
+            [new GraphNode('flaky', 'test.flaky')],
+            [],
+        );
+
+        $result = $this->engine()->runGraph($graph, []);
+
+        $this->assertSame(RunState::Succeeded, $result->state);
+        $this->assertSame(2, FlakyThenSucceedsNode::$invocations);
+    }
+
+    public function test_embedded_handler_timeout_is_enforced(): void
+    {
+        $graph = new GraphDefinition(
+            [new GraphNode('slow', 'test.slow')],
+            [],
+        );
+
+        $result = $this->engine()->runGraph($graph, []);
+
+        $this->assertSame(RunState::Failed, $result->state);
+        $this->assertSame(NodeState::TimedOut->value, FlowRunNodeRecord::query()->where('node_id', 'slow')->value('status'));
     }
 
     public function test_external_effect_node_runs_outside_the_store_transaction(): void

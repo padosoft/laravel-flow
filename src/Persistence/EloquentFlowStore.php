@@ -71,14 +71,11 @@ final class EloquentFlowStore implements FlowStore, LockableFlowStore, RedactorA
     {
         $connection = DB::connection($this->connection);
 
-        // Embedded mode: if the host already opened a transaction on THIS
-        // connection, participate and leave the commit to the host. Owned
-        // mode keeps Laravel's nested-transaction/savepoint behaviour so 3.1
-        // stays byte-identical.
-        if ($this->reentrant && $connection->transactionLevel() > 0) {
-            return $callback();
-        }
-
+        // Embedded and owned modes both use the connection transaction API.
+        // When the host already opened a transaction, Laravel creates a
+        // savepoint: Flow still does not commit the host transaction, and a
+        // failed node unit of work can roll back without leaving partial
+        // domain writes for the host to commit.
         return $connection->transaction(
             static fn (mixed $_connection): mixed => $callback(),
         );

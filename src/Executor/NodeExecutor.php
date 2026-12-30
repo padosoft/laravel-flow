@@ -251,8 +251,24 @@ final class NodeExecutor
             while (true) {
                 $attemptStartedAt = ($this->clock)();
                 $attempts++;
-                if ($commitHandlerWithRow) {
-                    $result = $resolved->handler->execute($context);
+                if ($commitHandlerWithRow && $store !== null) {
+                    try {
+                        $result = $store->transaction(function () use ($resolved, $context, $policy, $attemptStartedAt): NodeResult {
+                            $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $attemptStartedAt);
+
+                            if (! $result->success && ! $result->paused && ! $result->dryRunSkipped) {
+                                throw new NodeAttemptException($result);
+                            }
+
+                            return $result;
+                        });
+                    } catch (NodeAttemptException $e) {
+                        $result = $e->result;
+                    }
+
+                    if (! $result instanceof NodeResult) {
+                        throw new FlowExecutionException('Embedded node attempt did not return a result.');
+                    }
                 } else {
                     $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $attemptStartedAt);
                 }

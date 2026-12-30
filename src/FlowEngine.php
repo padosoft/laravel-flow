@@ -27,6 +27,7 @@ use Padosoft\LaravelFlow\Contracts\ConditionalRunRepository;
 use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
 use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
+use Padosoft\LaravelFlow\Contracts\LockableFlowStore;
 use Padosoft\LaravelFlow\Contracts\OutboxRepository;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Contracts\RedactorAwareFlowStore;
@@ -754,10 +755,22 @@ class FlowEngine
         }
 
         $run = $store->transaction(function () use ($store, $runId, $nodeId, $payload, $approved): FlowRunRecord {
+            if ($store instanceof LockableFlowStore) {
+                $store->lockRunForUpdate($runId);
+            }
+
             $record = $store->runs()->find($runId);
 
             if (! $record instanceof FlowRunRecord) {
                 throw new FlowExecutionException(sprintf('Flow run [%s] was not found.', $runId));
+            }
+
+            $nodeState = $store->runNodes()->states($runId)[$nodeId] ?? null;
+
+            // A repeated or late decision must not rewrite a gate the run
+            // already consumed. Only a still-paused node on a paused run moves.
+            if ($record->status !== FlowRun::STATUS_PAUSED || $nodeState !== NodeState::Paused) {
+                return $record;
             }
 
             $coordinator = $this->graphApprovalCoordinator();

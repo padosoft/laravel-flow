@@ -90,6 +90,9 @@ jobs:
           psql -h 127.0.0.1 -U flow -d flow_test -c "GRANT CONNECT ON DATABASE flow_test TO flow_app;"
           psql -h 127.0.0.1 -U flow -d flow_test -c "GRANT CREATE, USAGE ON SCHEMA public TO flow_app;"
           psql -h 127.0.0.1 -U flow -d flow_test -c "ALTER SCHEMA public OWNER TO flow_app;"
+          psql -h 127.0.0.1 -U flow -d flow_test -c "CREATE ROLE flow_system LOGIN PASSWORD 'flow_system' NOSUPERUSER BYPASSRLS;"
+          psql -h 127.0.0.1 -U flow -d flow_test -c "GRANT CONNECT ON DATABASE flow_test TO flow_system;"
+          psql -h 127.0.0.1 -U flow -d flow_test -c "GRANT USAGE ON SCHEMA public TO flow_system;"
 
       - name: Run Flow embedded RLS test
         env:

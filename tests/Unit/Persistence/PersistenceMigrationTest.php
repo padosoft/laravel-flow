@@ -430,6 +430,22 @@ final class PersistenceMigrationTest extends PersistenceTestCase
         $this->assertFalse(Schema::hasColumn('flow_runs', 'definition_checksum'));
     }
 
+    public function test_embedded_column_migration_down_keeps_a_preexisting_tenant_column(): void
+    {
+        $this->migrateFlowTables();
+        $migration = require __DIR__.'/../../../database/migrations/2026_12_30_000001_add_embedded_mode_columns.php';
+        $migration->down();
+
+        Schema::table('flow_runs', function (Blueprint $table): void {
+            $table->string('org_id')->nullable();
+        });
+
+        $migration->up();
+        $migration->down();
+
+        $this->assertTrue(Schema::hasColumn('flow_runs', 'org_id'));
+    }
+
     public function test_standard_migrations_keep_global_idempotency_uniqueness(): void
     {
         $this->migrateFlowTables();

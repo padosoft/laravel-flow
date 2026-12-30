@@ -34,9 +34,30 @@ return new class extends Migration
             return;
         }
 
-        Schema::table('flow_runs', function (Blueprint $table) use ($tenantKey): void {
-            $table->dropUnique([$tenantKey, 'idempotency_key']);
-            $table->unique(['idempotency_key']);
+        $hasTenantUnique = false;
+        $hasGlobalUnique = false;
+
+        foreach (Schema::getIndexes('flow_runs') as $index) {
+            $columns = $index['columns'] ?? [];
+            $unique = (bool) ($index['unique'] ?? false);
+
+            if ($unique && $columns === [$tenantKey, 'idempotency_key']) {
+                $hasTenantUnique = true;
+            }
+
+            if ($unique && $columns === ['idempotency_key']) {
+                $hasGlobalUnique = true;
+            }
+        }
+
+        Schema::table('flow_runs', function (Blueprint $table) use ($tenantKey, $hasTenantUnique, $hasGlobalUnique): void {
+            if ($hasTenantUnique) {
+                $table->dropUnique([$tenantKey, 'idempotency_key']);
+            }
+
+            if (! $hasGlobalUnique) {
+                $table->unique(['idempotency_key']);
+            }
         });
     }
 

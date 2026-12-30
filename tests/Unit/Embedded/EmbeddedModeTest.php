@@ -23,6 +23,7 @@ use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
 use Padosoft\LaravelFlow\Exceptions\InputSchemaViolationException;
 use Padosoft\LaravelFlow\Exceptions\PersistenceUnavailableException;
 use Padosoft\LaravelFlow\Executor\Jobs\NodeJob;
+use Padosoft\LaravelFlow\Executor\NodeExecutor;
 use Padosoft\LaravelFlow\Executor\QueueGraphCoordinator;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Executor\State\RunState;
@@ -484,7 +485,11 @@ final class EmbeddedModeTest extends PersistenceTestCase
 
     public function test_retry_backoff_runs_outside_the_node_transaction(): void
     {
-        Sleep::fake();
+        $sleepLevels = [];
+        $this->bindSleeper(function (int $seconds) use (&$sleepLevels): void {
+            $sleepLevels[] = DB::connection('testing')->transactionLevel();
+            $this->assertSame(1, $seconds);
+        });
 
         $graph = new GraphDefinition(
             [new GraphNode('probe', 'test.backoff-probe')],
@@ -496,7 +501,61 @@ final class EmbeddedModeTest extends PersistenceTestCase
         $this->assertSame(RunState::Succeeded, $result->state);
         $this->assertSame(2, BackoffProbeNode::$invocations);
         $this->assertSame([1, 1], BackoffProbeNode::$transactionLevels);
-        Sleep::assertSleptTimes(1);
+        $this->assertSame([0], $sleepLevels);
+    }
+
+    public function test_inline_timer_sleep_runs_outside_the_node_transaction(): void
+    {
+        $this->app['config']->set('laravel-flow.executor.max_inline_delay_seconds', 5);
+        $sleepLevels = [];
+        $this->bindSleeper(function (int $seconds) use (&$sleepLevels): void {
+            $sleepLevels[] = DB::connection('testing')->transactionLevel();
+        });
+
+        $graph = new GraphDefinition(
+            [new GraphNode('t', 'test.timer', ['seconds' => 1])],
+            [],
+        );
+
+        $result = $this->engine()->runGraph($graph, []);
+
+        $this->assertSame(RunState::Succeeded, $result->state);
+        $this->assertSame([0], $sleepLevels);
+    }
+
+    public function test_retry_backoff_is_refused_while_the_host_transaction_is_open(): void
+    {
+        $graph = new GraphDefinition(
+            [new GraphNode('probe', 'test.backoff-probe')],
+            [],
+        );
+
+        try {
+            DB::connection('testing')->transaction(function () use ($graph): void {
+                $this->engine()->runGraph($graph, []);
+            });
+            $this->fail('Expected the open host transaction to refuse the retry backoff.');
+        } catch (FlowExecutionException $e) {
+            $this->assertStringContainsString('retry backoff', $e->getMessage());
+        }
+    }
+
+    public function test_inline_timer_sleep_is_refused_while_the_host_transaction_is_open(): void
+    {
+        $this->app['config']->set('laravel-flow.executor.max_inline_delay_seconds', 5);
+        $graph = new GraphDefinition(
+            [new GraphNode('t', 'test.timer', ['seconds' => 1])],
+            [],
+        );
+
+        try {
+            DB::connection('testing')->transaction(function () use ($graph): void {
+                $this->engine()->runGraph($graph, []);
+            });
+            $this->fail('Expected the open host transaction to refuse the inline timer sleep.');
+        } catch (FlowExecutionException $e) {
+            $this->assertStringContainsString('inline timer sleep', $e->getMessage());
+        }
     }
 
     public function test_timer_resumer_completes_a_due_embedded_timer(): void
@@ -595,13 +654,23 @@ final class EmbeddedModeTest extends PersistenceTestCase
     public function test_missing_tenant_column_fails_closed(): void
     {
         Schema::table('flow_runs', function (Blueprint $table): void {
-            $table->dropIndex(['org_id']);
+            $table->dropIndex('flow_runs_laravel_flow_embedded_tenant');
             $table->dropColumn('org_id');
         });
         $this->app->forgetInstance(FlowStore::class);
 
         $this->expectException(PersistenceUnavailableException::class);
         $this->app->make(FlowStore::class)->runs()->find('missing');
+    }
+
+    /**
+     * @param  callable(int): void  $sleeper
+     */
+    private function bindSleeper(callable $sleeper): void
+    {
+        $executor = $this->app->make(NodeExecutor::class);
+        $property = new \ReflectionProperty($executor, 'sleeper');
+        $property->setValue($executor, $sleeper(...));
     }
 
     private function engine(): FlowEngine

@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\DB;
 use Padosoft\LaravelFlow\Contracts\AuditRepository;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\LockableFlowStore;
+use Padosoft\LaravelFlow\Contracts\ManagesNodeTransactions;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Contracts\RedactorAwareFlowStore;
 use Padosoft\LaravelFlow\Contracts\RunNodeRepository;
@@ -18,7 +19,7 @@ use Padosoft\LaravelFlow\Embedded\NullTenantStamp;
 /**
  * @internal
  */
-final class EloquentFlowStore implements FlowStore, LockableFlowStore, RedactorAwareFlowStore
+final class EloquentFlowStore implements FlowStore, LockableFlowStore, ManagesNodeTransactions, RedactorAwareFlowStore
 {
     // Built once per store: the run-node repository memoises its schema probes
     // (`hasColumn`), and a fresh instance per runNodes() call would repeat that
@@ -31,16 +32,17 @@ final class EloquentFlowStore implements FlowStore, LockableFlowStore, RedactorA
         private readonly PayloadRedactor $redactor,
         private readonly bool $reentrant = false,
         private readonly ?TenantStamp $tenant = null,
+        private readonly ?string $systemConnection = null,
     ) {}
 
     public function runs(): RunRepository
     {
-        return new EloquentRunRepository($this->connection, $this->redactor, $this->tenant ?? new NullTenantStamp, $this->reentrant);
+        return new EloquentRunRepository($this->connection, $this->redactor, $this->tenant ?? new NullTenantStamp, $this->reentrant, $this->systemConnection);
     }
 
     public function runNodes(): RunNodeRepository
     {
-        return $this->runNodes ??= new EloquentRunNodeRepository($this->connection, $this->redactor, $this->tenant ?? new NullTenantStamp, $this->reentrant);
+        return $this->runNodes ??= new EloquentRunNodeRepository($this->connection, $this->redactor, $this->tenant ?? new NullTenantStamp, $this->reentrant, $this->systemConnection);
     }
 
     public function audit(): AuditRepository
@@ -50,7 +52,31 @@ final class EloquentFlowStore implements FlowStore, LockableFlowStore, RedactorA
 
     public function withPayloadRedactor(PayloadRedactor $redactor): FlowStore
     {
-        return new self($this->connection, $redactor, $this->reentrant, $this->tenant);
+        return new self($this->connection, $redactor, $this->reentrant, $this->tenant, $this->systemConnection);
+    }
+
+    public function beginNodeTransaction(): void
+    {
+        DB::connection($this->connection)->beginTransaction();
+    }
+
+    public function commitNodeTransaction(): void
+    {
+        DB::connection($this->connection)->commit();
+    }
+
+    public function rollBackNodeTransaction(): void
+    {
+        $connection = DB::connection($this->connection);
+
+        if ($connection->transactionLevel() > 0) {
+            $connection->rollBack();
+        }
+    }
+
+    public function nodeTransactionLevel(): int
+    {
+        return DB::connection($this->connection)->transactionLevel();
     }
 
     public function connectionName(): ?string

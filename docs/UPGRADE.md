@@ -36,6 +36,8 @@ Embedded mode is opt-in (`persistence.mode = embedded`). Then:
 - Do not publish `2026_12_30_000002_embedded_idempotency_per_tenant` on an owned store. The standard `laravel-flow-migrations` tag leaves the global unique on `idempotency_key`.
 - Bind `ExecutionContextResolver` so `restore()` enters the tenant before any query.
 - Resume host-gate pauses with `Flow::resumeFromHostGate()` inside the decision transaction.
+- Custom embedded stores must implement `SystemRunLookup`. Under PostgreSQL row security, set `embedded.system_connection` to a `BYPASSRLS` connection before scheduling `flow:resume-due-timers`.
+- Implement `ManagesNodeTransactions` when the host store must keep a local node unit open across handler and node-row write. A `FlowStore`-only implementation falls back to `transaction()`.
 
 `laravel-flow-ai` ^2.1, `laravel-flow-connect` ^2.1, and `laravel-flow-admin` ^3.x keep working on the owned store. In embedded mode the admin still reads Flow tables unless the host exposes the same read model.
 

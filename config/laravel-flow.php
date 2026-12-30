@@ -86,6 +86,13 @@ return [
         ],
     ],
 
+    // Optional Laravel connection whose database role has BYPASSRLS.
+    // flow:resume-due-timers uses it for dueTimers() and findForSystem()
+    // when embedded mode runs under PostgreSQL row security.
+    'embedded' => [
+        'system_connection' => env('LARAVEL_FLOW_SYSTEM_CONNECTION', null),
+    ],
+
     /*
     |--------------------------------------------------------------------------
     | Queue execution

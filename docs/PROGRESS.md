@@ -1,5 +1,9 @@
 # Progress
 
+## 2026-12-30 - Flow 3.2 second review fixes on PR #128
+
+Head after the second independent review adds `embedded.system_connection` for timer sweeps under PostgreSQL RLS, refuses backoff and inline timer sleep while a host transaction is open, and routes local node units through `ManagesNodeTransactions`. Do not merge or tag from this handoff.
+
 ## 2026-12-30 - Flow 3.2 embedded mode review fixes on PR #128
 
 Independent review of head `0b6990d` is addressed on `cursor/flow-embedded-mode-3-2-b638`. Owned mode keeps the 3.1 global idempotency unique and the attempts compare. Embedded migrations publish under `laravel-flow-embedded-migrations`. Timer sweep uses `SystemRunLookup`. External-effect nodes refuse an open host transaction and apply in the reopened transaction. Retry backoff and inline timer sleep stay outside the node transaction. PostgreSQL RLS is covered by a CI job. Do not merge or tag from this handoff.

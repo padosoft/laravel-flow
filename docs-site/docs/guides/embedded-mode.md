@@ -17,6 +17,9 @@ Use embedded mode when the host already stores the process, the approval decisio
     'mode' => 'embedded',
     'tenant_key' => 'org_id',
 ],
+'embedded' => [
+    'system_connection' => 'flow_system',
+],
 'default_storage' => 'tenant',
 'context_resolver' => App\Flow\HostContextResolver::class,
 'approval' => [
@@ -37,6 +40,8 @@ Point `default_storage` at the same connection as the domain. Do not open Flow t
 | `OutboxRepository` | Write the event in the change transaction. |
 | `ExecutionContextResolver` | `restore()` enters the tenant before any query. |
 | `TenantStamp` | Current tenant written on Flow rows when those tables stay in use. |
+| `ManagesNodeTransactions` | Optional. `beginNodeTransaction()`, `commitNodeTransaction()`, and `rollBackNodeTransaction()` keep a local node unit open while sleeps stay outside. A store that implements only `FlowStore` falls back to `transaction()`. |
+| `SystemRunLookup` | Required for a custom embedded store. `findForSystem()` loads a run for the timer sweeper without the tenant filter. |
 
 ## Transaction rules
 
@@ -45,7 +50,7 @@ Point `default_storage` at the same connection as the domain. Do not open Flow t
 3. If no transaction is open, Flow opens and closes one on the store connection.
 4. A local node handler and the node row share one commit. Retry backoff and inline timer sleep run outside that transaction.
 5. A node that calls the network or a model implements `DeclaresExternalEffects`. Flow calls it with no open store transaction, then reopens and writes the node row. `AppliesExternalResult::apply()` runs in that reopened transaction.
-6. An open host transaction refuses the external call.
+6. An open host transaction refuses the external call, a retry backoff greater than zero, and an inline timer sleep.
 7. `restore()` must not hold a transaction across that external call.
 
 ## Pause and resume
@@ -62,7 +67,7 @@ When the Flow webhook relay stays in use in embedded mode, claim increments `lea
 
 ## Tenant and idempotency
 
-Jobs carry `run_id`, domain id, and tenant. Re-running a job does not repeat a terminal node. On the Flow tables, publish `laravel-flow-embedded-migrations` to add the tenant column and make idempotency unique per tenant. The standard migrations tag does not change global idempotency uniqueness. A missing tenant column raises an error.
+Jobs carry `run_id`, domain id, and tenant. Re-running a job does not repeat a terminal node. On the Flow tables, publish `laravel-flow-embedded-migrations` to add the tenant column and make idempotency unique per tenant. The standard migrations tag does not change global idempotency uniqueness. A missing tenant column raises an error. Under PostgreSQL row security, set `embedded.system_connection` to a connection whose role has `BYPASSRLS`. The timer sweeper uses that connection for `dueTimers()` and `SystemRunLookup::findForSystem()`. Without it, `flow:resume-due-timers` fails instead of returning zero timers.
 
 ## Dry-run, saga, AI
 

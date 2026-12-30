@@ -179,11 +179,14 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             /** @var string|null $connection */
             $connection = $app->make(ConfigRepository::class)->get('laravel-flow.default_storage');
 
+            $systemConnection = $app->make(ConfigRepository::class)->get('laravel-flow.embedded.system_connection');
+
             return new EloquentFlowStore(
                 connection: $connection,
                 redactor: $app->make(ExecutionScopedPayloadRedactor::class),
                 reentrant: EmbeddedMode::isEmbedded($app->make(ConfigRepository::class)),
                 tenant: $app->make(TenantStamp::class),
+                systemConnection: is_string($systemConnection) && $systemConnection !== '' ? $systemConnection : null,
             );
         });
 

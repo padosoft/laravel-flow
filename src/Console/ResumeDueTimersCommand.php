@@ -9,9 +9,12 @@ use Illuminate\Contracts\Bus\Dispatcher as BusDispatcher;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Support\Facades\Date;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
+use Padosoft\LaravelFlow\Contracts\LockableFlowStore;
 use Padosoft\LaravelFlow\Contracts\SystemRunLookup;
 use Padosoft\LaravelFlow\Contracts\TimerRepository;
 use Padosoft\LaravelFlow\Embedded\EmbeddedMode;
+use Padosoft\LaravelFlow\Embedded\SystemConnection;
+use Padosoft\LaravelFlow\Exceptions\PersistenceUnavailableException;
 use Padosoft\LaravelFlow\Executor\Jobs\ResumeTimerJob;
 use Throwable;
 
@@ -65,6 +68,22 @@ final class ResumeDueTimersCommand extends Command
             return self::FAILURE;
         }
 
+        $storeConnection = $store instanceof LockableFlowStore ? $store->connectionName() : null;
+
+        try {
+            SystemConnection::assertSweepCanSeeTimers($storeConnection, $config);
+        } catch (PersistenceUnavailableException $e) {
+            $this->error($e->getMessage());
+
+            return self::FAILURE;
+        }
+
+        if (EmbeddedMode::isEmbedded($config) && ! $store->runs() instanceof SystemRunLookup) {
+            $this->error('Embedded timer sweep requires the run repository to implement Padosoft\LaravelFlow\Contracts\SystemRunLookup.');
+
+            return self::FAILURE;
+        }
+
         try {
             $due = $timers->dueTimers(Date::now(), $limit);
         } catch (Throwable) {
@@ -84,6 +103,12 @@ final class ResumeDueTimersCommand extends Command
             $run = $runs instanceof SystemRunLookup
                 ? $runs->findForSystem($timer['run_id'])
                 : $runs->find($timer['run_id']);
+
+            if (EmbeddedMode::isEmbedded($config) && $run === null) {
+                $this->error(sprintf('Embedded timer sweep could not load run [%s] through SystemRunLookup.', $timer['run_id']));
+
+                return self::FAILURE;
+            }
             $executionContext = is_array($run?->execution_context) ? $run->execution_context : [];
             $tenantKey = EmbeddedMode::tenantKey($config);
             $tenantId = $run?->getAttribute($tenantKey);

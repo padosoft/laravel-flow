@@ -100,6 +100,7 @@ final class PublicApiContractTest extends TestCase
         yield 'DeclaresExternalEffects (3.2)' => ['Padosoft\\LaravelFlow\\Node\\DeclaresExternalEffects'];
         yield 'AppliesExternalResult (3.2)' => ['Padosoft\\LaravelFlow\\Node\\AppliesExternalResult'];
         yield 'SystemRunLookup contract (3.2)' => ['Padosoft\\LaravelFlow\\Contracts\\SystemRunLookup'];
+        yield 'ManagesNodeTransactions contract (3.2)' => ['Padosoft\\LaravelFlow\\Contracts\\ManagesNodeTransactions'];
 
         yield 'FlowDashboardReadModel' => ['Padosoft\\LaravelFlow\\Dashboard\\FlowDashboardReadModel'];
         yield 'DashboardActionAuthorizer' => ['Padosoft\\LaravelFlow\\Dashboard\\Authorization\\DashboardActionAuthorizer'];

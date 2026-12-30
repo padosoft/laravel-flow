@@ -594,13 +594,18 @@ Use embedded mode when the host already owns process state, approvals, outbox, a
     'mode' => env('LARAVEL_FLOW_PERSISTENCE_MODE', 'owned'), // owned|embedded
     'tenant_key' => env('LARAVEL_FLOW_TENANT_KEY', 'org_id'),
 ],
+'embedded' => [
+    'system_connection' => env('LARAVEL_FLOW_SYSTEM_CONNECTION', null),
+],
 ```
 
 Rules:
 
 - `FlowStore::transaction()` joins an open transaction on the store connection and leaves the commit to the host.
-- A local node handler and the node row share that commit. Retry backoff and inline timer sleep stay outside the node transaction.
-- A node that calls the network or a model implements `Node\DeclaresExternalEffects`. Flow calls it with no open store transaction, then reopens and writes the node row. `Node\AppliesExternalResult::apply()` runs in that reopened transaction. An open host transaction refuses the external call.
+- A local node handler and the node row share that commit. Retry backoff and inline timer sleep stay outside the node transaction. An open host transaction refuses a backoff greater than zero and an inline timer sleep.
+- Node units use `ManagesNodeTransactions` when the store implements it. A store that implements only `FlowStore` falls back to `transaction()`.
+- A node that calls the network or a model implements `Node\DeclaresExternalEffects`. Flow calls it with no open store transaction, then reopens and writes the node row. `Node\AppliesExternalResult::apply()` runs in that reopened transaction only after a successful external call. An open host transaction refuses the external call.
+- `flow:resume-due-timers` uses `SystemRunLookup`. Under PostgreSQL row security, set `embedded.system_connection` to a connection whose role has `BYPASSRLS`.
 - `flow.approval` calls the host gate chosen by `ApprovalGateResolver` (node config `approval_gate`, then node type). The host resumes with `Flow::resumeFromHostGate()` inside the decision transaction.
 - Bind `OutboxRepository` to the host publisher. Lease fencing applies only in embedded mode. Owned mode keeps the 3.1 `attempts` compare.
 - Jobs carry run id, domain id, and tenant. Re-running a job does not repeat a terminal node.
@@ -678,6 +683,7 @@ return [
 | `persistence.enabled`     | `false`          | Enables synchronous engine writes to `flow_runs` and `flow_run_nodes`; `flow_audit` writes also require `audit_trail_enabled=true` and a non-dry-run execution. Dry-runs do not write. |
 | `persistence.mode`        | `owned`          | `owned` keeps the 3.1 Eloquent store. `embedded` joins the host transaction and uses host gates/outbox when those contracts are bound. |
 | `persistence.tenant_key`  | `org_id`         | Column stamped on Flow rows in embedded mode when the host still uses those tables. |
+| `embedded.system_connection` | `null`        | Laravel connection whose role has `BYPASSRLS`, used by the timer sweeper under PostgreSQL row security. |
 | `persistence.redaction`   | common secrets   | Redacts configured JSON payload keys before run, step, and audit payloads are stored.             |
 | `persistence.retention.days` | `null`         | Default retention window for `php artisan flow:prune`; pass `--days` to override per run.         |
 | `queue.lock_store`        | `null`           | Cache store used for queued run locks and approval resume/reject locks. When `null`, `Flow::dispatch()` captures the current `cache.default` store into the job; queued workers require a shared atomic lock store, while process-local `array` is accepted only with the `sync` queue driver. Approval resume/reject always rejects `array`. |

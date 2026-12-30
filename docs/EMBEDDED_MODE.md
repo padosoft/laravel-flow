@@ -20,6 +20,9 @@ Stay on the owned store when Flow is the system of record for runs.
     'mode' => 'embedded', // default: owned
     'tenant_key' => 'org_id',
 ],
+'embedded' => [
+    'system_connection' => 'flow_system', // BYPASSRLS role; required when FORCE RLS hides rows from the app role
+],
 'default_storage' => 'tenant', // same connection as the domain
 'approval' => [
     'gate_resolver' => App\Flow\HostApprovalGateResolver::class,
@@ -37,8 +40,9 @@ Bind `FlowStore`, `ApprovalRepository`, `OutboxRepository`, and `TenantStamp` wh
 4. A node that only writes the host database runs in the same commit as the node row.
 5. A node that calls the network or a model implements `Node\DeclaresExternalEffects`. Flow runs the handler with no open store transaction, then reopens a transaction and writes the node row. If the handler implements `Node\AppliesExternalResult`, `apply()` runs in that same reopened transaction.
 6. Retry backoff and inline timer sleep run outside the node transaction.
-7. If the host transaction is already open, Flow refuses a `DeclaresExternalEffects` node instead of calling it inside that transaction.
-8. `ExecutionContextResolver::restore()` must enter the tenant before any query. It must not hold a transaction across an external call.
+7. If the host transaction is already open, Flow refuses a `DeclaresExternalEffects` node, a retry backoff greater than zero, and an inline timer sleep.
+8. Node units go through `ManagesNodeTransactions` when the store implements it. A store that implements only `FlowStore` falls back to `FlowStore::transaction()` for each attempt and for the node-row write. Sleeps stay outside those callbacks.
+9. `ExecutionContextResolver::restore()` must enter the tenant before any query. It must not hold a transaction across an external call.
 
 ## Host gates
 
@@ -54,12 +58,12 @@ If the Flow webhook relay stays in use in embedded mode, claim increments `lease
 
 ## Multi-tenant idempotency
 
-When the host keeps the Flow tables, publish `php artisan vendor:publish --tag=laravel-flow-embedded-migrations` and migrate. That tag adds the configured `tenant_key` column and replaces the global idempotency unique with a per-tenant unique. The standard `laravel-flow-migrations` tag does not publish the idempotency change. If the tenant column is missing, embedded mode raises `PersistenceUnavailableException`. Jobs carry `run_id`, domain id, and tenant in the execution context. `flow:resume-due-timers` loads the run through `SystemRunLookup` so the sweeper can restore the tenant. Re-running a job does not repeat a terminal node.
+When the host keeps the Flow tables, publish `php artisan vendor:publish --tag=laravel-flow-embedded-migrations` and migrate. That tag adds the configured `tenant_key` column and replaces the global idempotency unique with a per-tenant unique. The standard `laravel-flow-migrations` tag does not publish the idempotency change. If the tenant column is missing, embedded mode raises `PersistenceUnavailableException`. Jobs carry `run_id`, domain id, and tenant in the execution context. `flow:resume-due-timers` loads the run through `SystemRunLookup` so the sweeper can restore the tenant. A custom store in embedded mode must implement `SystemRunLookup`; otherwise the command fails. Under PostgreSQL row security, configure `embedded.system_connection` with a dedicated role that has `BYPASSRLS`. Without that connection the command fails instead of reporting zero due timers. Re-running a job does not repeat a terminal node.
 
 ## Minimal host sketch
 
 ```php
-final class ProcessStore implements LockableFlowStore
+final class ProcessStore implements LockableFlowStore, ManagesNodeTransactions
 {
     public function connectionName(): ?string { return 'tenant'; }
 

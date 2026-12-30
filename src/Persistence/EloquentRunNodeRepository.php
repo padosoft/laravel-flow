@@ -42,6 +42,7 @@ final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, R
         private readonly PayloadRedactor $redactor,
         private readonly TenantStamp $tenant = new NullTenantStamp,
         private readonly bool $embedded = false,
+        private readonly ?string $systemConnection = null,
     ) {}
 
     public function createOrUpdate(string $runId, string $nodeId, array $attributes): FlowRunNodeRecord
@@ -146,7 +147,7 @@ final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, R
         // already-aborted run; TimerResumer no-ops for it, so without this filter
         // such stale rows (oldest first) would be selected forever and starve the
         // valid timers behind them, notably with a small --limit.
-        foreach ($this->newModel()->newQuery()
+        foreach ($this->systemModel()->newQuery()
             ->where('status', NodeState::Paused->value)
             ->whereNotNull('resume_at')
             ->where('resume_at', '<=', $now)
@@ -171,7 +172,7 @@ final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, R
         $remaining = $limit - count($timers);
 
         if ($remaining > 0) {
-            $connection = $this->newModel()->getConnection();
+            $connection = $this->systemModel()->getConnection();
             $grace = DateTimeImmutable::createFromInterface($now)->modify('-'.self::STALLED_GRACE_SECONDS.' seconds');
 
             foreach ($connection->table('flow_run_nodes as timer')
@@ -362,6 +363,11 @@ final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, R
     private function newModel(): FlowRunNodeRecord
     {
         return (new FlowRunNodeRecord)->setConnection($this->connection);
+    }
+
+    private function systemModel(): FlowRunNodeRecord
+    {
+        return (new FlowRunNodeRecord)->setConnection($this->systemConnection ?? $this->connection);
     }
 
     /**

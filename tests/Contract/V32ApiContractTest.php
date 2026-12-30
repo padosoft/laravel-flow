@@ -7,6 +7,7 @@ namespace Padosoft\LaravelFlow\Tests\Contract;
 use Padosoft\LaravelFlow\Contracts\ApprovalGateResolver;
 use Padosoft\LaravelFlow\Contracts\HostApprovalGate;
 use Padosoft\LaravelFlow\Contracts\LockableFlowStore;
+use Padosoft\LaravelFlow\Contracts\ManagesNodeTransactions;
 use Padosoft\LaravelFlow\Contracts\OutboxRepository;
 use Padosoft\LaravelFlow\Contracts\SystemRunLookup;
 use Padosoft\LaravelFlow\Contracts\TenantStamp;
@@ -32,6 +33,7 @@ final class V32ApiContractTest extends TestCase
             DeclaresExternalEffects::class,
             AppliesExternalResult::class,
             SystemRunLookup::class,
+            ManagesNodeTransactions::class,
         ] as $type) {
             $reflection = new ReflectionClass($type);
             $this->assertTrue($reflection->isInterface());

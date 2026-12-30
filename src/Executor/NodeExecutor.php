@@ -16,6 +16,7 @@ use Padosoft\LaravelFlow\Contracts\ApprovalGateResolver;
 use Padosoft\LaravelFlow\Contracts\ApproverResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\LockableFlowStore;
+use Padosoft\LaravelFlow\Contracts\ManagesNodeTransactions;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
 use Padosoft\LaravelFlow\Embedded\EmbeddedMode;
 use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
@@ -75,6 +76,9 @@ final class NodeExecutor
         private readonly bool $preemptiveTimeouts = true,
         private readonly ?GraphEvents $events = null,
         private readonly ?ApproverResolver $approverResolver = null,
+        // Optional sleeper used by tests to observe the transaction level at
+        // the moment a retry backoff or an inline timer wait runs.
+        private ?Closure $sleeper = null,
     ) {}
 
     /**
@@ -232,6 +236,7 @@ final class NodeExecutor
         $external = $resolved->handler instanceof DeclaresExternalEffects;
         $commitHandlerWithRow = $this->embedded() && $store !== null && ! $dryRun && ! $external;
         $heldTransaction = false;
+        $hostTransactionOpen = $this->embedded() && ! $dryRun && $this->storeTransactionLevel($store) > 0;
 
         if ($external && $this->embedded() && ! $dryRun) {
             $this->assertNoOpenStoreTransaction($store);
@@ -255,6 +260,7 @@ final class NodeExecutor
             $queued,
             $commitHandlerWithRow,
             $external,
+            $hostTransactionOpen,
             &$attempts,
             &$availableAt,
             &$heldTransaction,
@@ -262,7 +268,7 @@ final class NodeExecutor
             while (true) {
                 $attemptStartedAt = ($this->clock)();
                 $attempts++;
-                if ($commitHandlerWithRow && $store !== null) {
+                if ($commitHandlerWithRow && $store instanceof ManagesNodeTransactions) {
                     $this->beginStoreTransaction($store);
                     $heldTransaction = true;
                     $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $attemptStartedAt);
@@ -270,6 +276,24 @@ final class NodeExecutor
                     if (! $result->success && ! $result->paused && ! $result->dryRunSkipped) {
                         $this->rollBackStoreTransaction($store);
                         $heldTransaction = false;
+                    }
+                } elseif ($commitHandlerWithRow && $store !== null) {
+                    try {
+                        $result = $store->transaction(function () use ($resolved, $context, $policy, $attemptStartedAt): NodeResult {
+                            $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $attemptStartedAt);
+
+                            if (! $result->success && ! $result->paused && ! $result->dryRunSkipped) {
+                                throw new NodeAttemptException($result);
+                            }
+
+                            return $result;
+                        });
+                    } catch (NodeAttemptException $e) {
+                        $result = $e->result;
+                    }
+
+                    if (! $result instanceof NodeResult) {
+                        throw new FlowExecutionException('Embedded node attempt did not return a result.');
                     }
                 } else {
                     $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $attemptStartedAt);
@@ -302,7 +326,11 @@ final class NodeExecutor
                 // A dry run must not delay the process (no executor-driven side
                 // effects); it still records the computed schedule.
                 if (! $dryRun) {
-                    Sleep::for($backoff)->seconds();
+                    if ($hostTransactionOpen && $backoff > 0) {
+                        throw new FlowExecutionException('A retry backoff cannot sleep while the host transaction is open. Close the host transaction, then retry the node.');
+                    }
+
+                    $this->sleepSeconds($backoff);
                 }
             }
 
@@ -359,12 +387,16 @@ final class NodeExecutor
                 } elseif ($queued) {
                     $resumeAt = $result->resumeAt;
                 } elseif ($remaining <= $this->maxInlineDelaySeconds) {
+                    if ($hostTransactionOpen) {
+                        throw new FlowExecutionException('An inline timer sleep cannot run while the host transaction is open. Close the host transaction, or run the graph queued.');
+                    }
+
                     if ($heldTransaction && $store !== null) {
                         $this->commitStoreTransaction($store);
                         $heldTransaction = false;
                     }
 
-                    Sleep::for($remaining)->seconds();
+                    $this->sleepSeconds($remaining);
                     // The node completes AFTER the wait, so its finish time and
                     // duration must include it (both were captured before the sleep).
                     $finishedAt = ($this->clock)();
@@ -434,9 +466,10 @@ final class NodeExecutor
                 $this->beginStoreTransaction($store);
             }
 
-            $writeNode = function () use ($store, $runId, $node, $sequence, $state, $dryRun, $resolved, $context, $routed, $attempts, $availableAt, $startedAt, $finishedAt, $activePorts, $resumeAt, $external, &$result): void {
-                if ($external && $resolved->handler instanceof AppliesExternalResult && ! $dryRun) {
+            $writeNode = function () use ($store, $runId, $node, $sequence, &$state, $dryRun, $resolved, $context, $routed, $attempts, $availableAt, $startedAt, $finishedAt, $activePorts, $resumeAt, $external, &$result): void {
+                if ($external && $result->success && ! $result->paused && $resolved->handler instanceof AppliesExternalResult && ! $dryRun) {
                     $result = $resolved->handler->apply($context, $result);
+                    $state = $this->stateFor($result);
                 }
 
                 $this->persist($store, $runId, $node, $sequence, $state, $dryRun, [
@@ -522,7 +555,7 @@ final class NodeExecutor
                 $heldTransaction = false;
             }
 
-            if (! $commitHandlerWithRow || $store === null) {
+            if (! $commitHandlerWithRow || $store === null || $e instanceof FlowExecutionException) {
                 throw $e;
             }
 
@@ -765,16 +798,34 @@ final class NodeExecutor
 
     private function beginStoreTransaction(FlowStore $store): void
     {
+        if ($store instanceof ManagesNodeTransactions) {
+            $store->beginNodeTransaction();
+
+            return;
+        }
+
         $this->storeConnection($store)->beginTransaction();
     }
 
     private function commitStoreTransaction(FlowStore $store): void
     {
+        if ($store instanceof ManagesNodeTransactions) {
+            $store->commitNodeTransaction();
+
+            return;
+        }
+
         $this->storeConnection($store)->commit();
     }
 
     private function rollBackStoreTransaction(FlowStore $store): void
     {
+        if ($store instanceof ManagesNodeTransactions) {
+            $store->rollBackNodeTransaction();
+
+            return;
+        }
+
         $connection = $this->storeConnection($store);
 
         if ($connection->transactionLevel() > 0) {
@@ -789,7 +840,22 @@ final class NodeExecutor
 
     private function storeTransactionLevel(?FlowStore $store): int
     {
+        if ($store instanceof ManagesNodeTransactions) {
+            return $store->nodeTransactionLevel();
+        }
+
         return $this->storeConnection($store)->transactionLevel();
+    }
+
+    private function sleepSeconds(int $seconds): void
+    {
+        if ($this->sleeper !== null) {
+            ($this->sleeper)($seconds);
+
+            return;
+        }
+
+        Sleep::for($seconds)->seconds();
     }
 
     private function storeConnection(?FlowStore $store): ConnectionInterface

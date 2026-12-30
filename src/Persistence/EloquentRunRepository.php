@@ -44,6 +44,7 @@ final class EloquentRunRepository implements ConditionalRunRepository, RunReposi
         private readonly PayloadRedactor $redactor,
         private readonly TenantStamp $tenant = new NullTenantStamp,
         private readonly bool $embedded = false,
+        private readonly ?string $systemConnection = null,
     ) {}
 
     public function create(array $attributes): FlowRunRecord
@@ -104,7 +105,9 @@ final class EloquentRunRepository implements ConditionalRunRepository, RunReposi
 
     public function findForSystem(string $runId): ?FlowRunRecord
     {
-        return $this->newModel()->newQuery()->where('id', $runId)->first();
+        $connection = $this->systemConnection ?? $this->connection;
+
+        return (new FlowRunRecord)->setConnection($connection)->newQuery()->where('id', $runId)->first();
     }
 
     public function findByIdempotencyKey(string $idempotencyKey): ?FlowRunRecord

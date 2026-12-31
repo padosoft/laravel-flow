@@ -11,6 +11,7 @@ use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\Schema;
 use Padosoft\LaravelFlow\Contracts\BranchAwareRunNodeRepository;
 use Padosoft\LaravelFlow\Contracts\PayloadRedactor;
+use Padosoft\LaravelFlow\Contracts\RepeatTimerRepository;
 use Padosoft\LaravelFlow\Contracts\RunNodeRepository;
 use Padosoft\LaravelFlow\Contracts\TenantStamp;
 use Padosoft\LaravelFlow\Contracts\TimerRepository;
@@ -23,7 +24,7 @@ use Padosoft\LaravelFlow\Models\FlowRunNodeRecord;
 /**
  * @internal
  */
-final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, RunNodeRepository, TimerRepository
+final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, RepeatTimerRepository, RunNodeRepository, TimerRepository
 {
     private ?bool $hasActivePortsColumn = null;
 
@@ -160,6 +161,23 @@ final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, R
             $timers[] = ['run_id' => (string) $row->run_id, 'node_id' => (string) $row->node_id];
         }
 
+        $remainingRepeat = $limit - count($timers);
+
+        if ($remainingRepeat > 0) {
+            foreach ($this->systemModel()->newQuery()
+                ->where('status', NodeState::Pending->value)
+                ->where('node_type', 'flow.repeat')
+                ->whereNotNull('resume_at')
+                ->whereExists(static fn ($query) => $query->from('flow_runs as run')
+                    ->whereColumn('run.id', 'flow_run_nodes.run_id')
+                    ->whereIn('run.status', ['pending', 'running', 'paused']))
+                ->orderBy('resume_at')
+                ->limit($remainingRepeat)
+                ->get(['run_id', 'node_id']) as $row) {
+                $timers[] = ['run_id' => (string) $row->run_id, 'node_id' => (string) $row->node_id];
+            }
+        }
+
         // Also a timer that was COMPLETED but whose run never advanced: the flip
         // committed and then the coordinator could not be enqueued (a queue
         // outage), and no job retry is coming (e.g. `--sync`, or retries
@@ -268,6 +286,42 @@ final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, R
             ->where('run_id', $runId)
             ->where('node_id', $nodeId)
             ->where('status', NodeState::Succeeded->value)
+            ->whereNotNull('resume_at')
+            ->exists();
+    }
+
+    public function reopenRepeatTimer(string $runId, string $nodeId, DateTimeInterface $now): bool
+    {
+        if (! $this->resumeAtColumnExists()) {
+            return false;
+        }
+
+        $reopen = $this->newModel()->newQuery()
+            ->where('run_id', $runId)
+            ->where('node_id', $nodeId)
+            ->where('node_type', 'flow.repeat')
+            ->where('status', NodeState::Paused->value)
+            ->whereNotNull('resume_at')
+            ->where('resume_at', '<=', $now);
+        $this->scopeTenant($reopen);
+
+        return $reopen->update([
+            'status' => NodeState::Pending->value,
+            'updated_at' => $this->newModel()->freshTimestamp(),
+        ]) === 1;
+    }
+
+    public function isReopenedRepeatTimer(string $runId, string $nodeId): bool
+    {
+        if (! $this->resumeAtColumnExists()) {
+            return false;
+        }
+
+        return $this->newModel()->newQuery()
+            ->where('run_id', $runId)
+            ->where('node_id', $nodeId)
+            ->where('node_type', 'flow.repeat')
+            ->where('status', NodeState::Pending->value)
             ->whereNotNull('resume_at')
             ->exists();
     }

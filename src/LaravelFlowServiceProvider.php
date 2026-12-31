@@ -73,14 +73,17 @@ use Padosoft\LaravelFlow\Executor\Nodes\ConditionsNode;
 use Padosoft\LaravelFlow\Executor\Nodes\ForEachNode;
 use Padosoft\LaravelFlow\Executor\Nodes\MapNode;
 use Padosoft\LaravelFlow\Executor\Nodes\MergeNode;
+use Padosoft\LaravelFlow\Executor\Nodes\RepeatNode;
 use Padosoft\LaravelFlow\Executor\Nodes\RespondNode;
 use Padosoft\LaravelFlow\Executor\Nodes\SubFlowNode;
 use Padosoft\LaravelFlow\Executor\QueueGraphCoordinator;
 use Padosoft\LaravelFlow\Executor\ReadinessResolver;
+use Padosoft\LaravelFlow\Executor\Repeat\RepeatCoordinator;
 use Padosoft\LaravelFlow\Executor\TimerResumer;
 use Padosoft\LaravelFlow\Forensics\ForensicExporter;
 use Padosoft\LaravelFlow\Forensics\ForensicVerifier;
 use Padosoft\LaravelFlow\Graph\DefinitionSigner;
+use Padosoft\LaravelFlow\Graph\Exceptions\DefinitionNotFoundException;
 use Padosoft\LaravelFlow\Graph\GraphValidator;
 use Padosoft\LaravelFlow\Node\Attributes\FlowNode;
 use Padosoft\LaravelFlow\Node\NodeCatalog;
@@ -122,6 +125,7 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         SubFlowNode::class,
         ForEachNode::class,
         MapNode::class,
+        RepeatNode::class,
         ApprovalGateNode::class,
         ConditionsNode::class,
         RespondNode::class,
@@ -330,6 +334,25 @@ final class LaravelFlowServiceProvider extends ServiceProvider
         // instance serves the validator, the console command and any host
         // that wants to ask the question itself.
         $this->app->singleton(TaintAnalyzer::class);
+        $this->app->singleton(GraphValidator::class, function (Container $app): GraphValidator {
+            return new GraphValidator(
+                $app->make(NodeRegistry::class),
+                $app->make(TaintAnalyzer::class),
+                static function (string $flow, ?int $version) use ($app): bool {
+                    $definitions = $app->make(DefinitionRepository::class);
+
+                    try {
+                        $stored = $version !== null
+                            ? $definitions->find($flow, $version)
+                            : $definitions->latest($flow, 'published');
+                    } catch (DefinitionNotFoundException) {
+                        return false;
+                    }
+
+                    return $stored !== null && $stored->status === 'published';
+                },
+            );
+        });
 
         $this->app->singleton(ReadinessResolver::class);
         $this->app->singleton(InputRouter::class);
@@ -478,6 +501,20 @@ final class LaravelFlowServiceProvider extends ServiceProvider
             $app->make(FlowStore::class),
             static fn (): \DateTimeImmutable => Date::now()->toDateTimeImmutable(),
         ));
+        $this->app->bind(RepeatCoordinator::class, function (Container $app): RepeatCoordinator {
+            $queue = $app->make(ConfigRepository::class)->get('laravel-flow.executor.queue');
+
+            return new RepeatCoordinator(
+                $app->make(ChildFlowRunner::class),
+                $app->make(NodeChildRepository::class),
+                $app->make(FlowStore::class),
+                $app->make(GraphSaga::class),
+                $app->make(ConfigRepository::class),
+                static fn (): \DateTimeImmutable => Date::now()->toDateTimeImmutable(),
+                $app->make(BusDispatcher::class),
+                is_string($queue) && $queue !== '' ? $queue : null,
+            );
+        });
         $this->app->bind(JoinCoordinator::class, function (Container $app): JoinCoordinator {
             $lockStore = $app->make(ConfigRepository::class)->get('laravel-flow.executor.lock_store')
                 ?? $app->make(ConfigRepository::class)->get('laravel-flow.queue.lock_store');
@@ -492,6 +529,9 @@ final class LaravelFlowServiceProvider extends ServiceProvider
                 $app->make(CacheFactory::class),
                 static fn (): \DateTimeImmutable => Date::now()->toDateTimeImmutable(),
                 is_string($lockStore) && $lockStore !== '' ? $lockStore : null,
+                30,
+                5,
+                $app->make(RepeatCoordinator::class),
             );
         });
         $this->app->bind(QueueGraphCoordinator::class, function (Container $app): QueueGraphCoordinator {

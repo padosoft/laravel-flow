@@ -8,6 +8,7 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Padosoft\LaravelFlow\Contracts\DefinitionRepository;
 use Padosoft\LaravelFlow\Contracts\ExecutionContextResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\TenantStamp;
@@ -21,6 +22,7 @@ use Padosoft\LaravelFlow\Models\FlowRunNodeRecord;
 use Padosoft\LaravelFlow\Models\FlowRunRecord;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\DomainWriteNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\Embedded\HostContextResolver;
+use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\PollStatusNode;
 use Padosoft\LaravelFlow\Tests\Fixtures\GraphNodes\TimerNode;
 use Padosoft\LaravelFlow\Tests\Unit\Persistence\PersistenceTestCase;
 use PDOException;
@@ -53,7 +55,7 @@ final class EmbeddedPostgresRlsTest extends PersistenceTestCase
         $app['config']->set('laravel-flow.persistence.tenant_key', 'org_id');
         $app['config']->set('laravel-flow.default_storage', 'pgsql_flow');
         $app['config']->set('queue.default', 'sync');
-        $app['config']->set('laravel-flow.nodes.handlers', [DomainWriteNode::class, TimerNode::class]);
+        $app['config']->set('laravel-flow.nodes.handlers', [DomainWriteNode::class, TimerNode::class, PollStatusNode::class]);
         $app['config']->set('database.connections.pgsql_nobypass', [
             'driver' => 'pgsql',
             'host' => getenv('LARAVEL_FLOW_PGSQL_HOST') ?: '127.0.0.1',
@@ -255,6 +257,51 @@ final class EmbeddedPostgresRlsTest extends PersistenceTestCase
         $this->assertSame(NodeState::Succeeded->value, $status);
         $this->assertSame('org-a', $org);
         $this->assertSame(1, TimerNode::$executions);
+    }
+
+    public function test_repeat_runs_under_row_security_and_stamps_child_runs(): void
+    {
+        $pdo = DB::connection('pgsql_flow')->getPdo();
+
+        foreach (['flow_runs', 'flow_run_nodes'] as $table) {
+            $pdo->exec('ALTER TABLE '.$table.' ENABLE ROW LEVEL SECURITY');
+            $pdo->exec('ALTER TABLE '.$table.' FORCE ROW LEVEL SECURITY');
+            $pdo->exec('DROP POLICY IF EXISTS '.$table.'_org ON '.$table);
+            $pdo->exec("CREATE POLICY {$table}_org ON {$table} USING (org_id = current_setting('app.org_id', true))");
+        }
+
+        DB::connection('pgsql_flow')->transaction(function (): void {
+            DB::connection('pgsql_flow')->statement("SET LOCAL app.org_id = 'org-a'");
+            $repository = $this->app->make(DefinitionRepository::class);
+            $stored = $repository->createDraft('poller', new GraphDefinition([new GraphNode('poll', 'test.poll')], []));
+            $repository->publish('poller', $stored->version);
+        });
+
+        $graph = new GraphDefinition([
+            new GraphNode('repeat', 'flow.repeat', [
+                'flow' => 'poller',
+                'input' => ['attempt' => 0, 'readyAfter' => 2],
+                'until' => ['op' => 'and', 'items' => [['field' => 'poll.status', 'operator' => 'eq', 'value' => 'published']]],
+                'maxIterations' => 3,
+                'carry' => 'output',
+            ]),
+        ], []);
+
+        $result = DB::connection('pgsql_flow')->transaction(function () use ($graph) {
+            DB::connection('pgsql_flow')->statement("SET LOCAL app.org_id = 'org-a'");
+
+            return $this->app->make(FlowEngine::class)->runGraph($graph, []);
+        });
+
+        $this->assertSame(RunState::Succeeded, $result->state);
+
+        $hidden = DB::connection('pgsql_flow')->transaction(function (): int {
+            DB::connection('pgsql_flow')->statement("SET LOCAL app.org_id = 'org-b'");
+
+            return (int) FlowRunRecord::query()->count();
+        });
+
+        $this->assertSame(0, $hidden);
     }
 
     public function test_timer_sweeper_fails_when_system_connection_role_cannot_bypass_rls(): void

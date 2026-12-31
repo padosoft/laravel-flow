@@ -13,6 +13,7 @@ use Padosoft\LaravelFlow\Broadcasting\GraphProgressBroadcaster;
 use Padosoft\LaravelFlow\Contracts\ConditionalRunRepository;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\LockableFlowStore;
+use Padosoft\LaravelFlow\Contracts\RepeatTimerRepository;
 use Padosoft\LaravelFlow\Contracts\TimerRepository;
 use Padosoft\LaravelFlow\Executor\Jobs\CoordinatorJob;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
@@ -86,6 +87,8 @@ final class TimerResumer
                 return;
             }
 
+            $graph = (new GraphSerializer)->fromArray($run->graph);
+            $repeatDelay = ($graph->node($nodeId)->type ?? '') === 'flow.repeat';
             $dueAt = $timers->pendingTimer($runId, $nodeId);
 
             if ($dueAt === null) {
@@ -97,7 +100,11 @@ final class TimerResumer
                 // idempotent (claims are compare-and-set) — so a retry of the
                 // job, or a duplicate, just re-enters it. Anything else (a
                 // cancelled node, an approval pause, an unknown node) is a no-op.
-                if (! $timers->isResumedTimer($runId, $nodeId)) {
+                $reopened = $repeatDelay
+                    && $timers instanceof RepeatTimerRepository
+                    && $timers->isReopenedRepeatTimer($runId, $nodeId);
+
+                if (! $timers->isResumedTimer($runId, $nodeId) && ! $reopened) {
                     return;
                 }
             } else {
@@ -109,12 +116,16 @@ final class TimerResumer
                     return;
                 }
 
-                if (! $timers->resumeTimer($runId, $nodeId, $now)) {
+                if ($repeatDelay && $timers instanceof RepeatTimerRepository) {
+                    if (! $timers->reopenRepeatTimer($runId, $nodeId, $now)) {
+                        return;
+                    }
+                } elseif (! $timers->resumeTimer($runId, $nodeId, $now)) {
                     return;
                 }
 
                 // Only the attempt that actually flipped the node announces it.
-                $announce = true;
+                $announce = ! $repeatDelay;
             }
 
             // A run finalized as `paused` (nothing else in flight) goes back to
@@ -130,10 +141,32 @@ final class TimerResumer
                 }
             }
 
-            $graph = (new GraphSerializer)->fromArray($run->graph);
             $position = array_search($nodeId, $graph->topologicalOrder(), true);
             $sequence = $position === false ? 0 : (int) $position;
             $nodeType = $graph->node($nodeId)->type ?? '';
+
+            if ($repeatDelay) {
+                $existing = [];
+
+                foreach ($this->store->runNodes()->forRun($runId) as $row) {
+                    $existing[(string) $row->node_id] = true;
+                }
+
+                $sequenceOf = array_flip($graph->topologicalOrder());
+
+                foreach ($graph->nodes as $graphNode) {
+                    if (isset($existing[$graphNode->id])) {
+                        continue;
+                    }
+
+                    $this->store->runNodes()->createOrUpdate($runId, $graphNode->id, [
+                        'node_type' => $graphNode->type,
+                        'sequence' => $sequenceOf[$graphNode->id] ?? 0,
+                        'status' => NodeState::Pending->value,
+                        'dry_run_skipped' => false,
+                    ]);
+                }
+            }
 
             $dispatch = new CoordinatorJob(
                 runId: $runId,

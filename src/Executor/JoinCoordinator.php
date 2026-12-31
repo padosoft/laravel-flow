@@ -10,6 +10,7 @@ use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Cache\LockProvider;
 use Padosoft\LaravelFlow\Contracts\NodeChildRepository;
 use Padosoft\LaravelFlow\Contracts\RunNodeRepository;
+use Padosoft\LaravelFlow\Executor\Repeat\RepeatCoordinator;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Models\FlowNodeChildRecord;
 use Padosoft\LaravelFlow\Models\FlowRunNodeRecord;
@@ -44,6 +45,7 @@ final class JoinCoordinator
         // contended worker retries rather than parking for the whole TTL.
         private readonly int $lockSeconds = 30,
         private readonly int $blockSeconds = 5,
+        private readonly ?RepeatCoordinator $repeat = null,
     ) {}
 
     /**
@@ -90,6 +92,16 @@ final class JoinCoordinator
                 // safe to return redundantly because a coordinator
                 // dispatch/advance is itself idempotent.
                 return $this->parentIfAlreadyResumed($parentRunId, $parentNodeId);
+            }
+
+            if ($this->parentNodeType($parentRunId, $parentNodeId) === 'flow.repeat' && $this->repeat !== null) {
+                $repeat = $this->repeat->childCompleted($parentRunId, $parentNodeId, $childStatus, $childOutputs);
+
+                if ($repeat === null) {
+                    return null;
+                }
+
+                return new JoinResult($parentRunId, $parentNodeId, $repeat['state'], []);
             }
 
             // Windowing: release the next pending item now that a running slot
@@ -166,6 +178,10 @@ final class JoinCoordinator
         $outputs = $parentNode->outputs;
         /** @var list<mixed> $results */
         $results = is_array($outputs) && is_array($outputs['results'] ?? null) ? $outputs['results'] : [];
+
+        if ($parentNode->node_type === 'flow.repeat') {
+            $results = [];
+        }
 
         return new JoinResult($parentRunId, $parentNodeId, $state, $results);
     }

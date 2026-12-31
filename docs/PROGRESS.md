@@ -1,5 +1,9 @@
 # Progress
 
+## 2026-12-31 - Flow 3.3.0 `flow.repeat` on branch `cursor/flow-repeat-node-d193`
+
+Additive `flow.repeat` for bounded until-loops. Local gates: Pint pass, PHPStan clean, Unit 1139 / Architecture 6 / Contract 161. PostgreSQL RLS coverage is in `EmbeddedPostgresRlsTest`. Do not merge or tag from this handoff; independent review comes first.
+
 ## 2026-12-30 - Flow 3.2 third review fixes on PR #128
 
 The FlowStore-only fallback now commits the last handler attempt and the node row in one transaction, and refuses retry waits and inline timer sleeps. `NodeExecutor::withSleeper()` keeps the constructor signature stable. The timer sweeper checks `BYPASSRLS` on the system connection when PostgreSQL row security is active. Do not merge or tag from this handoff.

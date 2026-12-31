@@ -37,9 +37,13 @@ use Padosoft\LaravelFlow\Provenance\TaintAnalyzer;
  */
 final class GraphValidator
 {
+    /**
+     * @param  (\Closure(string, ?int): bool)|null  $publishedFlowExists
+     */
     public function __construct(
         private readonly NodeRegistry $registry,
         private readonly ?TaintAnalyzer $taint = null,
+        private readonly ?\Closure $publishedFlowExists = null,
     ) {}
 
     /**
@@ -159,6 +163,16 @@ final class GraphValidator
             }
         }
 
+        foreach ($graph->nodes as $node) {
+            if ($node->type !== 'flow.repeat') {
+                continue;
+            }
+
+            foreach ($this->repeatViolations($node) as $violation) {
+                $violations[] = $violation;
+            }
+        }
+
         // flow.conditions: a malformed condition group (unknown operator,
         // depth, value shape) is rejected at publish, not at the first run.
         foreach ($graph->nodes as $node) {
@@ -202,6 +216,55 @@ final class GraphValidator
         if ($violations !== []) {
             throw new InvalidGraphException($violations);
         }
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function repeatViolations(GraphNode $node): array
+    {
+        $violations = [];
+        $config = $node->config;
+
+        $flow = $config['flow'] ?? null;
+
+        if (! is_string($flow) || $flow === '') {
+            $violations[] = "Node [{$node->id}]: flow.repeat requires a non-empty flow.";
+        } elseif ($this->publishedFlowExists !== null) {
+            $version = isset($config['version']) && is_numeric($config['version']) && (int) $config['version'] > 0
+                ? (int) $config['version']
+                : null;
+
+            if (! ($this->publishedFlowExists)($flow, $version)) {
+                $violations[] = "Node [{$node->id}]: flow.repeat child flow [{$flow}] is not published.";
+            }
+        }
+
+        if (! array_key_exists('maxIterations', $config) || ! is_numeric($config['maxIterations']) || (int) $config['maxIterations'] < 1) {
+            $violations[] = "Node [{$node->id}]: flow.repeat requires maxIterations >= 1.";
+        }
+
+        if (! isset($config['until']) || ! is_array($config['until'])) {
+            $violations[] = "Node [{$node->id}]: flow.repeat requires an until condition group.";
+        } else {
+            try {
+                ConditionEvaluator::validate($config['until']);
+            } catch (InvalidConditionException $e) {
+                $violations[] = "Node [{$node->id}]: {$e->getMessage()}";
+            }
+        }
+
+        if (isset($config['delaySeconds'], $config['backoff']) && $config['backoff'] !== []) {
+            $violations[] = "Node [{$node->id}]: flow.repeat accepts delaySeconds or backoff, not both.";
+        }
+
+        foreach (['carry' => ['original', 'output', 'merge'], 'onExhausted' => ['fail', 'succeed'], 'onChildFailure' => ['fail', 'iterate']] as $key => $allowed) {
+            if (isset($config[$key]) && ! in_array($config[$key], $allowed, true)) {
+                $violations[] = "Node [{$node->id}]: flow.repeat {$key} is invalid.";
+            }
+        }
+
+        return $violations;
     }
 
     private function taintAnalyzer(): TaintAnalyzer

@@ -394,7 +394,7 @@ final class NodeExecutor
             $resumeAt = null;
             $timed = false;
 
-            if ($state === NodeState::Paused && $result->resumeAt !== null) {
+            while ($state === NodeState::Paused && $result->resumeAt !== null) {
                 // Remember that this result was a timed pause even when it is converted
                 // to a success below: it must never reach the node cache (a hit would
                 // serve an immediate success, skipping the handler and the delay).
@@ -402,11 +402,26 @@ final class NodeExecutor
                 $remaining = $result->resumeAt->getTimestamp() - ($this->clock)()->getTimestamp();
 
                 if ($dryRun || $remaining <= 0) {
+                    if ($node->type === 'flow.repeat' && ! $dryRun) {
+                        $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), ($this->clock)());
+                        $state = $this->stateFor($result);
+
+                        continue;
+                    }
+
                     $state = NodeState::Succeeded;
                     $result = NodeResult::success($result->outputs, $result->businessImpact);
-                } elseif ($queued) {
+
+                    break;
+                }
+
+                if ($queued) {
                     $resumeAt = $result->resumeAt;
-                } elseif ($remaining <= $this->maxInlineDelaySeconds) {
+
+                    break;
+                }
+
+                if ($remaining <= $this->maxInlineDelaySeconds) {
                     if ($flowStoreFallback) {
                         throw new FlowExecutionException('A FlowStore-only embedded store cannot sleep inline for a timer. Implement ManagesNodeTransactions, or run the graph queued.');
                     }
@@ -424,17 +439,29 @@ final class NodeExecutor
                     // The node completes AFTER the wait, so its finish time and
                     // duration must include it (both were captured before the sleep).
                     $finishedAt = ($this->clock)();
+
+                    if ($node->type === 'flow.repeat') {
+                        $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $finishedAt);
+                        $state = $this->stateFor($result);
+
+                        continue;
+                    }
+
                     $state = NodeState::Succeeded;
                     $result = NodeResult::success($result->outputs, $result->businessImpact);
-                } else {
-                    $result = NodeResult::failed(new FlowExecutionException(sprintf(
-                        'Node [%s] must wait %d s, more than the %d s a synchronous run sleeps (laravel-flow.executor.max_inline_delay_seconds); run the graph queued (Flow::dispatchGraph) or raise the limit.',
-                        $node->id,
-                        $remaining,
-                        $this->maxInlineDelaySeconds,
-                    )));
-                    $state = NodeState::Failed;
+
+                    break;
                 }
+
+                $result = NodeResult::failed(new FlowExecutionException(sprintf(
+                    'Node [%s] must wait %d s, more than the %d s a synchronous run sleeps (laravel-flow.executor.max_inline_delay_seconds); run the graph queued (Flow::dispatchGraph) or raise the limit.',
+                    $node->id,
+                    $remaining,
+                    $this->maxInlineDelaySeconds,
+                )));
+                $state = NodeState::Failed;
+
+                break;
             }
 
             // Approval token issuance is owned by the EXECUTOR, not the node —

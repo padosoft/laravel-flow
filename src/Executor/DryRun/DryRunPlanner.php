@@ -123,7 +123,18 @@ final class DryRunPlanner
         // documented failure mode) — anything else propagates so a real
         // programming/configuration error is never hidden as "no cost".
         try {
-            return $this->registry->get($node->type)->cost?->estimate;
+            $estimate = $this->registry->get($node->type)->cost?->estimate;
+
+            if ($estimate !== null && $node->type === 'flow.repeat') {
+                $max = $node->config['maxIterations'] ?? 1;
+                $factor = is_numeric($max) && (int) $max >= 1 ? (int) $max : 1;
+
+                foreach ($estimate as $dimension => $amount) {
+                    $estimate[$dimension] = $amount * $factor;
+                }
+            }
+
+            return $estimate;
         } catch (UnknownNodeTypeException) {
             return null;
         }

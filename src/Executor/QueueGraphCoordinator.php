@@ -469,9 +469,12 @@ final class QueueGraphCoordinator
             return;
         }
 
+        $parentGraph = (new GraphSerializer)->fromArray($parent->graph);
+        $this->seedMissingPendingRows($joinResult->parentRunId, $parentGraph);
+
         $this->bus->dispatch(new CoordinatorJob(
             runId: $joinResult->parentRunId,
-            graph: (new GraphSerializer)->fromArray($parent->graph),
+            graph: $parentGraph,
             definitionName: (string) $parent->definition_name,
             input: is_array($parent->input) ? $parent->input : [],
             queue: $parent->queue ?? $this->queue,
@@ -481,6 +484,30 @@ final class QueueGraphCoordinator
             executionContext: is_array($parent->execution_context) ? $parent->execution_context : [],
             metadata: is_array($parent->metadata) ? $parent->metadata : [],
         ));
+    }
+
+    private function seedMissingPendingRows(string $runId, GraphDefinition $graph): void
+    {
+        $existing = [];
+
+        foreach ($this->store->runNodes()->forRun($runId) as $row) {
+            $existing[(string) $row->node_id] = true;
+        }
+
+        $sequenceOf = array_flip($graph->topologicalOrder());
+
+        foreach ($graph->nodes as $node) {
+            if (isset($existing[$node->id])) {
+                continue;
+            }
+
+            $this->store->runNodes()->createOrUpdate($runId, $node->id, [
+                'node_type' => $node->type,
+                'sequence' => $sequenceOf[$node->id] ?? 0,
+                'status' => NodeState::Pending->value,
+                'dry_run_skipped' => false,
+            ]);
+        }
     }
 
     /**

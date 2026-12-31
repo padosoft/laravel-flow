@@ -182,7 +182,11 @@ final class GraphSaga
         }
 
         foreach (array_reverse($graph->topologicalOrder()) as $id) {
-            if (($nodeStates[$id] ?? NodeState::Pending) !== NodeState::Succeeded) {
+            $state = $nodeStates[$id] ?? NodeState::Pending;
+
+            // A failed flow.repeat still ran completed child iterations that
+            // may need reverse-order compensation.
+            if ($state !== NodeState::Succeeded && ! ($state === NodeState::Failed && ($nodesById[$id]->type ?? '') === 'flow.repeat')) {
                 continue;
             }
 

@@ -25,6 +25,16 @@ If you currently depend on internal classes, switch to the matching public contr
 
 ---
 
+## v3.2 → v3.3
+
+No action is required if you do not use `flow.repeat`. Bindings, tables, and existing `@api` signatures are unchanged.
+
+`flow.repeat` is a new built-in control node. It reuses `flow_node_children` and `flow_run_nodes.resume_at`. Publish the child flow before publishing a parent that repeats it. Optional config: `laravel-flow.repeat.max_iterations`, `max_delay_seconds`, `history_limit`.
+
+A custom `RunNodeRepository` that runs `flow.repeat` with a delay must also implement `Contracts\RepeatTimerRepository`. The Eloquent store already does. Without that contract a delay fails instead of completing the loop.
+
+See [`docs/REPEAT.md`](REPEAT.md).
+
 ## v3.1 → v3.2
 
 No action is required if you stay on the owned store (`persistence.mode` omitted or `owned`). Bindings, tables, and `@api` signatures are unchanged.

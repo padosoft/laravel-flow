@@ -1,5 +1,14 @@
 # Lessons
 
+## 2026-12-31 (v3.3, flow.repeat)
+
+- `NodeResult::pausedUntil()` completes a delay node as `succeeded`. A loop node cannot reuse that completion: after the wait it must re-enter the handler, otherwise the next iteration never starts. `flow.repeat` therefore re-opens a due delay to `pending` and lets the coordinator claim it again.
+- Record the next child as `pending` before starting a delay. After the wait, the ledger already names the next index, so a resume cannot invent a second copy of the same iteration. The unique key `(run_id, parent_node_id, child_index)` is the idempotency backstop.
+- A failed `flow.repeat` still ran completed child iterations. Saga compensation must include that failed node, then walk those children in reverse index order.
+- `resume_at` must be cleared when `flow.repeat` pauses for a child. A leftover expired timestamp makes the sweeper reopen the node and race the join. The join must also spawn the next child AFTER releasing its lock: on the sync queue the child can finish and re-enter `childCompleted()` before spawn returns.
+- If the process dies after `completeChild` and before the repeat advances, a redelivered completion must recompute the next step from the ledger. Recovering only a terminal parent leaves the loop stuck in `paused`.
+- `RepeatCoordinator::inspect()` must judge the child it started with. If the join has already completed that child and recorded a later iteration, the last ledger row is pending or running: evaluating `until` or `onChildFailure` against that row fails the loop or reads the next input as the finished output. Return paused and leave the advance to the join.
+
 ## 2026-09-28 (v2.6, timed resume — core PR-B)
 
 - A queued timer cannot be modelled as "a delayed job resumes the node" alone: the `sync` queue driver ignores `->delay()` and runs the job at once, BEFORE the timer is due. The resume job therefore has to treat "not due yet" as a normal outcome — re-dispatch itself with the remaining (capped) delay on a real driver, and stop on `sync`, leaving the persisted `resume_at` for the `flow:resume-due-timers` sweeper. The sweeper is not optional polish; it is the only thing that resumes a timer on `sync` (and after a lost job), and the test suite runs on `sync`, so the end-to-end test drives it explicitly.

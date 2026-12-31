@@ -102,6 +102,10 @@
           "path": "/guides/branching"
         },
         {
+          "title": "Repeat until",
+          "path": "/guides/repeat"
+        },
+        {
           "title": "Connect nodes",
           "path": "/guides/connect-nodes"
         },

@@ -10,6 +10,7 @@ use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Cache\LockProvider;
 use Padosoft\LaravelFlow\Contracts\NodeChildRepository;
 use Padosoft\LaravelFlow\Contracts\RunNodeRepository;
+use Padosoft\LaravelFlow\Executor\Repeat\RepeatCoordinator;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Models\FlowNodeChildRecord;
 use Padosoft\LaravelFlow\Models\FlowRunNodeRecord;
@@ -44,6 +45,7 @@ final class JoinCoordinator
         // contended worker retries rather than parking for the whole TTL.
         private readonly int $lockSeconds = 30,
         private readonly int $blockSeconds = 5,
+        private readonly ?RepeatCoordinator $repeat = null,
     ) {}
 
     /**
@@ -51,7 +53,7 @@ final class JoinCoordinator
      *
      * @param  array<string, mixed>|null  $childOutputs
      */
-    public function childCompleted(string $childRunId, string $childStatus, ?array $childOutputs): ?JoinResult
+    private function completeChildLocked(string $childRunId, string $childStatus, ?array $childOutputs): ?JoinResult
     {
         $child = $this->children->findByChildRun($childRunId);
 
@@ -89,7 +91,15 @@ final class JoinCoordinator
                 // one-shot CAS outcome) so the caller retries the dispatch;
                 // safe to return redundantly because a coordinator
                 // dispatch/advance is itself idempotent.
+                if ($this->parentNodeType($parentRunId, $parentNodeId) === 'flow.repeat' && $this->repeat !== null) {
+                    return $this->repeatJoinResult($parentRunId, $parentNodeId, $this->repeat->recoverFromLedger($parentRunId, $parentNodeId));
+                }
+
                 return $this->parentIfAlreadyResumed($parentRunId, $parentNodeId);
+            }
+
+            if ($this->parentNodeType($parentRunId, $parentNodeId) === 'flow.repeat' && $this->repeat !== null) {
+                return $this->repeatJoinResult($parentRunId, $parentNodeId, $this->repeat->childCompleted($parentRunId, $parentNodeId, $childStatus, $childOutputs));
             }
 
             // Windowing: release the next pending item now that a running slot
@@ -104,6 +114,28 @@ final class JoinCoordinator
         } finally {
             $lock->release();
         }
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $childOutputs
+     */
+    public function childCompleted(string $childRunId, string $childStatus, ?array $childOutputs): ?JoinResult
+    {
+        $result = $this->completeChildLocked($childRunId, $childStatus, $childOutputs);
+
+        if ($this->repeat === null) {
+            return $result;
+        }
+
+        $child = $this->children->findByChildRun($childRunId);
+
+        if ($child === null || $this->parentNodeType($child->run_id, $child->parent_node_id) !== 'flow.repeat') {
+            return $result;
+        }
+
+        $this->repeat->spawnPending($child->run_id, $child->parent_node_id);
+
+        return $this->repeatJoinResult($child->run_id, $child->parent_node_id, $this->repeat->recoverFromLedger($child->run_id, $child->parent_node_id)) ?? $result;
     }
 
     /**
@@ -133,6 +165,29 @@ final class JoinCoordinator
         ]);
 
         return new JoinResult($parentRunId, $parentNodeId, $state, $outputs);
+    }
+
+    /**
+     * @param  array{finished: bool, state: NodeState, outputs: array<string, mixed>, spawn?: bool}|null  $repeat
+     */
+    private function repeatJoinResult(string $parentRunId, string $parentNodeId, ?array $repeat): ?JoinResult
+    {
+        if ($repeat === null) {
+            $parentNode = $this->parentNode($parentRunId, $parentNodeId);
+            $state = $parentNode !== null ? NodeState::tryFrom((string) $parentNode->status) : null;
+
+            if ($state === NodeState::Succeeded || $state === NodeState::Failed) {
+                return new JoinResult($parentRunId, $parentNodeId, $state, []);
+            }
+
+            return null;
+        }
+
+        if (! $repeat['finished']) {
+            return null;
+        }
+
+        return new JoinResult($parentRunId, $parentNodeId, $repeat['state'], []);
     }
 
     private function parentNodeType(string $parentRunId, string $parentNodeId): string
@@ -166,6 +221,10 @@ final class JoinCoordinator
         $outputs = $parentNode->outputs;
         /** @var list<mixed> $results */
         $results = is_array($outputs) && is_array($outputs['results'] ?? null) ? $outputs['results'] : [];
+
+        if ($parentNode->node_type === 'flow.repeat') {
+            $results = [];
+        }
 
         return new JoinResult($parentRunId, $parentNodeId, $state, $results);
     }

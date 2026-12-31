@@ -394,7 +394,7 @@ final class NodeExecutor
             $resumeAt = null;
             $timed = false;
 
-            if ($state === NodeState::Paused && $result->resumeAt !== null) {
+            while ($state === NodeState::Paused && $result->resumeAt !== null) {
                 // Remember that this result was a timed pause even when it is converted
                 // to a success below: it must never reach the node cache (a hit would
                 // serve an immediate success, skipping the handler and the delay).
@@ -402,11 +402,26 @@ final class NodeExecutor
                 $remaining = $result->resumeAt->getTimestamp() - ($this->clock)()->getTimestamp();
 
                 if ($dryRun || $remaining <= 0) {
+                    if ($node->type === 'flow.repeat' && ! $dryRun) {
+                        $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), ($this->clock)());
+                        $state = $this->stateFor($result);
+
+                        continue;
+                    }
+
                     $state = NodeState::Succeeded;
                     $result = NodeResult::success($result->outputs, $result->businessImpact);
-                } elseif ($queued) {
+
+                    break;
+                }
+
+                if ($queued) {
                     $resumeAt = $result->resumeAt;
-                } elseif ($remaining <= $this->maxInlineDelaySeconds) {
+
+                    break;
+                }
+
+                if ($remaining <= $this->maxInlineDelaySeconds) {
                     if ($flowStoreFallback) {
                         throw new FlowExecutionException('A FlowStore-only embedded store cannot sleep inline for a timer. Implement ManagesNodeTransactions, or run the graph queued.');
                     }
@@ -424,17 +439,29 @@ final class NodeExecutor
                     // The node completes AFTER the wait, so its finish time and
                     // duration must include it (both were captured before the sleep).
                     $finishedAt = ($this->clock)();
+
+                    if ($node->type === 'flow.repeat') {
+                        $result = $this->runAttempt($resolved->handler, $context, $this->timeoutFor($resolved->handler, $policy), $finishedAt);
+                        $state = $this->stateFor($result);
+
+                        continue;
+                    }
+
                     $state = NodeState::Succeeded;
                     $result = NodeResult::success($result->outputs, $result->businessImpact);
-                } else {
-                    $result = NodeResult::failed(new FlowExecutionException(sprintf(
-                        'Node [%s] must wait %d s, more than the %d s a synchronous run sleeps (laravel-flow.executor.max_inline_delay_seconds); run the graph queued (Flow::dispatchGraph) or raise the limit.',
-                        $node->id,
-                        $remaining,
-                        $this->maxInlineDelaySeconds,
-                    )));
-                    $state = NodeState::Failed;
+
+                    break;
                 }
+
+                $result = NodeResult::failed(new FlowExecutionException(sprintf(
+                    'Node [%s] must wait %d s, more than the %d s a synchronous run sleeps (laravel-flow.executor.max_inline_delay_seconds); run the graph queued (Flow::dispatchGraph) or raise the limit.',
+                    $node->id,
+                    $remaining,
+                    $this->maxInlineDelaySeconds,
+                )));
+                $state = NodeState::Failed;
+
+                break;
             }
 
             // Approval token issuance is owned by the EXECUTOR, not the node —
@@ -490,10 +517,48 @@ final class NodeExecutor
                 $this->beginStoreTransaction($store);
             }
 
-            $writeNode = function () use ($store, $runId, $node, $sequence, &$state, $dryRun, $resolved, $context, $routed, $attempts, $availableAt, $startedAt, $finishedAt, $activePorts, $resumeAt, $external, &$result): void {
+            $writeNode = function () use ($store, $runId, $node, $sequence, &$state, $dryRun, $resolved, $context, $routed, $attempts, $availableAt, $startedAt, $finishedAt, $activePorts, &$resumeAt, $external, &$result): void {
                 if ($external && $result->success && ! $result->paused && $resolved->handler instanceof AppliesExternalResult && ! $dryRun) {
                     $result = $resolved->handler->apply($context, $result);
                     $state = $this->stateFor($result);
+                }
+
+                // On the sync queue a child can finish before this persist.
+                // The join may already have completed the repeat or opened a
+                // delay; do not clobber that durable state with the stale pause.
+                if ($store !== null && $node->type === 'flow.repeat' && $state === NodeState::Paused) {
+                    foreach ($store->runNodes()->forRun($runId) as $row) {
+                        if ($row->node_id !== $node->id) {
+                            continue;
+                        }
+
+                        $rowState = NodeState::tryFrom((string) $row->status);
+                        $outputs = is_array($row->outputs) ? $row->outputs : [];
+
+                        if ($rowState === NodeState::Succeeded || $rowState === NodeState::Failed) {
+                            $state = $rowState;
+                            $result = $rowState === NodeState::Succeeded
+                                ? NodeResult::success($outputs)
+                                : NodeResult::failed(new FlowExecutionException((string) ($row->error_message ?? 'flow.repeat failed.')));
+
+                            return;
+                        }
+
+                        if (($outputs['phase'] ?? null) === 'delay' && $row->resume_at !== null) {
+                            $dueAt = DateTimeImmutable::createFromInterface($row->resume_at);
+
+                            // Only a still-future delay written by the join
+                            // must survive this persist. A due delay that was
+                            // reopened must be allowed to pause for the child.
+                            if ($dueAt > ($this->clock)()) {
+                                $resumeAt = $dueAt;
+                                $result = NodeResult::pausedUntil($resumeAt, $outputs);
+                                $state = NodeState::Paused;
+                            }
+                        }
+
+                        break;
+                    }
                 }
 
                 $this->persist($store, $runId, $node, $sequence, $state, $dryRun, [
@@ -512,8 +577,13 @@ final class NodeExecutor
                     // Only a branching node writes the column, so every other row is
                     // byte-identical to before and an unmigrated database keeps working.
                     ...($activePorts !== null ? ['active_ports' => $activePorts] : []),
-                    // Likewise only a timer pause writes resume_at.
-                    ...($resumeAt !== null ? ['resume_at' => $resumeAt] : []),
+                    // A timer pause writes resume_at. flow.repeat must also
+                    // CLEAR it on a non-delay pause: a leftover expired
+                    // resume_at would make the sweeper reopen the node while
+                    // a child is still running or paused.
+                    ...($node->type === 'flow.repeat'
+                        ? ['resume_at' => $resumeAt]
+                        : ($resumeAt !== null ? ['resume_at' => $resumeAt] : [])),
                 ]);
             };
 

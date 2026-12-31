@@ -146,6 +146,44 @@ final class ChildFlowRunner
     }
 
     /**
+     * Same as {@see self::runInline()}, but a paused child leaves the ledger
+     * row `running` so a later resume of that child can complete the row.
+     * Used only by `flow.repeat`; fan-out/sub-flow keep the historical path.
+     *
+     * @param  array<string, mixed>  $input
+     * @return array{output: array<string, mixed>, succeeded: bool, paused: bool, status: string}
+     */
+    public function runInlineAllowPause(string $parentRunId, string $parentNodeId, GraphDefinition $graph, string $flow, ?int $version, array $input, int $childIndex): array
+    {
+        $this->children->recordPending($parentRunId, $parentNodeId, $childIndex, $flow, $version, $input);
+        $this->children->claimNextPending($parentRunId, $parentNodeId, ($this->clock)());
+
+        [$options, $root] = $this->childLineage($parentRunId, $parentNodeId, $childIndex);
+        $result = $this->engine->runChildGraph($graph, $input, $options, $flow, $root);
+        $now = ($this->clock)();
+
+        $this->children->attachChildRun($parentRunId, $parentNodeId, $childIndex, $result->runId);
+
+        if ($result->state === RunState::Paused) {
+            return [
+                'output' => $result->nodeOutputs,
+                'succeeded' => false,
+                'paused' => true,
+                'status' => $result->state->value,
+            ];
+        }
+
+        $this->children->completeChild($result->runId, $result->state->value, $result->nodeOutputs, $now);
+
+        return [
+            'output' => $result->nodeOutputs,
+            'succeeded' => $result->state === RunState::Succeeded,
+            'paused' => false,
+            'status' => $result->state->value,
+        ];
+    }
+
+    /**
      * Options and root for a child run: the parent's metadata, queue and
      * limits, and a root derived from the parent's root + node + item index
      * (UUID-shaped, deterministic) — so a retry that respawns the child gives

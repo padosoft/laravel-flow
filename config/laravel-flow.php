@@ -371,4 +371,20 @@ return [
         ],
     ],
 
+    /*
+    |--------------------------------------------------------------------------
+    | Repeat control node (3.3)
+    |--------------------------------------------------------------------------
+    |
+    | Caps for `flow.repeat`. A graph cannot ask for more iterations or a
+    | longer delay than these values. history_limit caps the optional compact
+    | history list written to the node output.
+    |
+    */
+    'repeat' => [
+        'max_iterations' => (int) env('LARAVEL_FLOW_REPEAT_MAX_ITERATIONS', 100),
+        'max_delay_seconds' => (int) env('LARAVEL_FLOW_REPEAT_MAX_DELAY', 86400),
+        'history_limit' => (int) env('LARAVEL_FLOW_REPEAT_HISTORY_LIMIT', 50),
+    ],
+
 ];

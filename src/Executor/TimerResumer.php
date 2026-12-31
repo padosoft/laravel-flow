@@ -15,6 +15,7 @@ use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\LockableFlowStore;
 use Padosoft\LaravelFlow\Contracts\RepeatTimerRepository;
 use Padosoft\LaravelFlow\Contracts\TimerRepository;
+use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
 use Padosoft\LaravelFlow\Executor\Jobs\CoordinatorJob;
 use Padosoft\LaravelFlow\Executor\State\NodeState;
 use Padosoft\LaravelFlow\Executor\State\RunState;
@@ -89,6 +90,17 @@ final class TimerResumer
 
             $graph = (new GraphSerializer)->fromArray($run->graph);
             $repeatDelay = ($graph->node($nodeId)->type ?? '') === 'flow.repeat';
+
+            if ($repeatDelay && ! $timers instanceof RepeatTimerRepository) {
+                throw new FlowExecutionException(
+                    'flow.repeat delay requires the run-node store to implement RepeatTimerRepository so a due delay re-opens the node instead of completing it.',
+                );
+            }
+
+            if ($repeatDelay && ! $this->repeatPauseIsDelay($runId, $nodeId)) {
+                return;
+            }
+
             $dueAt = $timers->pendingTimer($runId, $nodeId);
 
             if ($dueAt === null) {
@@ -206,6 +218,21 @@ final class TimerResumer
             : $this->connectionName;
 
         return $this->connections->connection($name);
+    }
+
+    private function repeatPauseIsDelay(string $runId, string $nodeId): bool
+    {
+        foreach ($this->store->runNodes()->forRun($runId) as $node) {
+            if ($node->node_id !== $nodeId) {
+                continue;
+            }
+
+            $outputs = is_array($node->outputs) ? $node->outputs : [];
+
+            return ($outputs['phase'] ?? null) === 'delay' && $node->resume_at !== null;
+        }
+
+        return false;
     }
 
     private function lockRun(string $runId): void

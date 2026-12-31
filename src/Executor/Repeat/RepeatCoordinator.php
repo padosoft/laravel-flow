@@ -13,6 +13,8 @@ use Padosoft\LaravelFlow\Conditions\ConditionEvaluator;
 use Padosoft\LaravelFlow\Conditions\InputPathFieldResolver;
 use Padosoft\LaravelFlow\Contracts\FlowStore;
 use Padosoft\LaravelFlow\Contracts\NodeChildRepository;
+use Padosoft\LaravelFlow\Contracts\RepeatTimerRepository;
+use Padosoft\LaravelFlow\Exceptions\FlowExecutionException;
 use Padosoft\LaravelFlow\Executor\ChildFlowRunner;
 use Padosoft\LaravelFlow\Executor\GraphSaga;
 use Padosoft\LaravelFlow\Executor\Jobs\ResumeTimerJob;
@@ -22,6 +24,7 @@ use Padosoft\LaravelFlow\FlowContext;
 use Padosoft\LaravelFlow\Graph\GraphDefinition;
 use Padosoft\LaravelFlow\Graph\GraphSerializer;
 use Padosoft\LaravelFlow\Models\FlowNodeChildRecord;
+use Padosoft\LaravelFlow\Models\FlowRunNodeRecord;
 use Padosoft\LaravelFlow\Node\NodeContext;
 use Padosoft\LaravelFlow\Node\NodeResult;
 use RuntimeException;
@@ -79,10 +82,14 @@ final class RepeatCoordinator
 
                 if ($childState !== null && $childState->isTerminal()) {
                     $output = is_array($child->output) ? $child->output : [];
-                    $this->children->completeChild($childRunId, $childState->value, $output, ($this->clock)());
+                    $completed = $this->children->completeChild($childRunId, $childState->value, $output, ($this->clock)());
                     $rows = $this->children->forParent((string) $last->run_id, (string) $last->parent_node_id);
 
-                    return $this->afterIteration($spec, $rows, $childState === RunState::Succeeded, $output, $childState->value);
+                    $last = $rows->last();
+                    $ledgerStatus = $last !== null ? (string) $last->status : $childState->value;
+                    $output = $last !== null && is_array($last->outputs) ? $last->outputs : $output;
+
+                    return $this->afterIteration($spec, $rows, $ledgerStatus === RunState::Succeeded->value, $output, $ledgerStatus);
                 }
             }
 
@@ -152,6 +159,7 @@ final class RepeatCoordinator
         }
 
         if ($decision['kind'] === 'delay') {
+            $this->assertRepeatTimerStore();
             $this->runner->recordPending(
                 $context->flowRunId,
                 $context->nodeId,
@@ -161,7 +169,7 @@ final class RepeatCoordinator
                 $decision['input'],
             );
 
-            return NodeResult::pausedUntil($this->resumeAt($decision['seconds']), $decision['progress']);
+            return NodeResult::pausedUntil($this->resumeAt($decision['seconds']), $this->delayOutputs($decision));
         }
 
         $this->runner->recordPending(
@@ -182,7 +190,7 @@ final class RepeatCoordinator
      * outcome: null when the parent stays paused, or a finished parent state.
      *
      * @param  array<string, mixed>|null  $childOutputs
-     * @return array{finished: bool, state: NodeState, outputs: array<string, mixed>}|null
+     * @return array{finished: bool, state: NodeState, outputs: array<string, mixed>, spawn?: bool}|null
      */
     public function childCompleted(string $parentRunId, string $parentNodeId, string $childStatus, ?array $childOutputs): ?array
     {
@@ -206,10 +214,60 @@ final class RepeatCoordinator
             $this->intConfig('laravel-flow.repeat.history_limit', 50),
         );
 
+        return $this->advanceFromLedger($parentRunId, $parentNodeId, $spec);
+    }
+
+    /**
+     * Recompute the next repeat step from the durable ledger. Safe to call
+     * again after a crash between completeChild and the advancement.
+     *
+     * @return array{finished: bool, state: NodeState, outputs: array<string, mixed>, spawn?: bool}|null
+     */
+    public function recoverFromLedger(string $parentRunId, string $parentNodeId): ?array
+    {
+        $parent = $this->store->runs()->find($parentRunId);
+
+        if ($parent === null || ! is_array($parent->graph)) {
+            return null;
+        }
+
+        $graph = (new GraphSerializer)->fromArray($parent->graph);
+        $node = $graph->node($parentNodeId);
+
+        if ($node === null || $node->type !== 'flow.repeat') {
+            return null;
+        }
+
+        $spec = RepeatSpec::fromInputs(
+            $node->config,
+            $this->intConfig('laravel-flow.repeat.max_iterations', 100),
+            $this->intConfig('laravel-flow.repeat.max_delay_seconds', 86400),
+            $this->intConfig('laravel-flow.repeat.history_limit', 50),
+        );
+
+        return $this->advanceFromLedger($parentRunId, $parentNodeId, $spec);
+    }
+
+    /**
+     * @return array{finished: bool, state: NodeState, outputs: array<string, mixed>, spawn?: bool}|null
+     */
+    private function advanceFromLedger(string $parentRunId, string $parentNodeId, RepeatSpec $spec): ?array
+    {
+        $parent = $this->store->runs()->find($parentRunId);
+        $parentNode = $this->parentNode($parentRunId, $parentNodeId);
+
+        if ($parentNode !== null && $this->delayStillOpen($parentNode)) {
+            return null;
+        }
+
         $rows = $this->children->forParent($parentRunId, $parentNodeId);
-        $succeeded = $childStatus === RunState::Succeeded->value;
-        $output = $childOutputs ?? [];
-        $decision = $this->afterIteration($spec, $rows, $succeeded, $output, $childStatus);
+        $decision = $this->inspect($spec, $rows);
+
+        if ($decision['kind'] === 'paused') {
+            $this->pauseWaitingForChild($parentRunId, $parentNodeId);
+
+            return null;
+        }
 
         if ($decision['kind'] === 'done') {
             $result = $decision['result'];
@@ -228,24 +286,54 @@ final class RepeatCoordinator
         }
 
         if ($decision['kind'] === 'delay') {
+            $this->assertRepeatTimerStore();
             $this->runner->recordPending($parentRunId, $parentNodeId, $decision['index'], $spec->flow, $spec->version, $decision['input']);
             $resumeAt = $this->resumeAt($decision['seconds']);
             $this->store->runNodes()->createOrUpdate($parentRunId, $parentNodeId, [
                 'node_type' => 'flow.repeat',
                 'status' => NodeState::Paused->value,
-                'outputs' => $decision['progress'],
+                'outputs' => $this->delayOutputs($decision),
                 'resume_at' => $resumeAt,
             ]);
-            $this->scheduleTimer($parentRunId, $parentNodeId, $resumeAt, is_array($parent->execution_context) ? $parent->execution_context : []);
+            $this->scheduleTimer($parentRunId, $parentNodeId, $resumeAt, $parent !== null && is_array($parent->execution_context) ? $parent->execution_context : []);
 
             return null;
         }
 
-        $childGraph = $this->runner->loadGraph($spec->flow, $spec->version);
         $this->runner->recordPending($parentRunId, $parentNodeId, $decision['index'], $spec->flow, $spec->version, $decision['input']);
-        $this->runner->spawnNextIfUnderCap($parentRunId, $parentNodeId, 1, $childGraph);
+        $this->pauseWaitingForChild($parentRunId, $parentNodeId);
 
-        return null;
+        return ['finished' => false, 'state' => NodeState::Paused, 'outputs' => [], 'spawn' => true];
+    }
+
+    public function spawnPending(string $parentRunId, string $parentNodeId): void
+    {
+        $parentNode = $this->parentNode($parentRunId, $parentNodeId);
+
+        if ($parentNode !== null && $this->delayStillOpen($parentNode)) {
+            return;
+        }
+
+        $parent = $this->store->runs()->find($parentRunId);
+
+        if ($parent === null || ! is_array($parent->graph)) {
+            return;
+        }
+
+        $node = (new GraphSerializer)->fromArray($parent->graph)->node($parentNodeId);
+
+        if ($node === null || $node->type !== 'flow.repeat') {
+            return;
+        }
+
+        $spec = RepeatSpec::fromInputs(
+            $node->config,
+            $this->intConfig('laravel-flow.repeat.max_iterations', 100),
+            $this->intConfig('laravel-flow.repeat.max_delay_seconds', 86400),
+            $this->intConfig('laravel-flow.repeat.history_limit', 50),
+        );
+        $graph = $this->runner->loadGraph($spec->flow, $spec->version);
+        $this->runner->spawnNextIfUnderCap($parentRunId, $parentNodeId, 1, $graph);
     }
 
     public function resumeAt(int $seconds): DateTimeImmutable
@@ -413,5 +501,62 @@ final class RepeatCoordinator
         $value = $this->config->get($key, $default);
 
         return is_numeric($value) && (int) $value >= 1 ? (int) $value : $default;
+    }
+
+    /**
+     * @param  array{kind: 'delay', seconds: int, progress: array<string, mixed>, index: int, input: array<string, mixed>}  $decision
+     * @return array<string, mixed>
+     */
+    private function delayOutputs(array $decision): array
+    {
+        return [
+            ...$decision['progress'],
+            'phase' => 'delay',
+            'next_index' => $decision['index'],
+        ];
+    }
+
+    private function pauseWaitingForChild(string $parentRunId, string $parentNodeId): void
+    {
+        $this->store->runNodes()->createOrUpdate($parentRunId, $parentNodeId, [
+            'node_type' => 'flow.repeat',
+            'status' => NodeState::Paused->value,
+            'resume_at' => null,
+        ]);
+    }
+
+    private function delayStillOpen(FlowRunNodeRecord $parentNode): bool
+    {
+        $outputs = is_array($parentNode->outputs) ? $parentNode->outputs : [];
+
+        if (($outputs['phase'] ?? null) !== 'delay' || $parentNode->resume_at === null) {
+            return false;
+        }
+
+        $resumeAt = $parentNode->resume_at instanceof \DateTimeInterface
+            ? DateTimeImmutable::createFromInterface($parentNode->resume_at)
+            : null;
+
+        return $resumeAt !== null && $resumeAt > ($this->clock)();
+    }
+
+    private function parentNode(string $parentRunId, string $parentNodeId): ?FlowRunNodeRecord
+    {
+        foreach ($this->store->runNodes()->forRun($parentRunId) as $node) {
+            if ($node->node_id === $parentNodeId) {
+                return $node;
+            }
+        }
+
+        return null;
+    }
+
+    private function assertRepeatTimerStore(): void
+    {
+        if (! $this->store->runNodes() instanceof RepeatTimerRepository) {
+            throw new FlowExecutionException(
+                'flow.repeat delay requires the run-node store to implement RepeatTimerRepository so a due delay re-opens the node instead of completing it.',
+            );
+        }
     }
 }

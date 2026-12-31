@@ -5,6 +5,8 @@
 - `NodeResult::pausedUntil()` completes a delay node as `succeeded`. A loop node cannot reuse that completion: after the wait it must re-enter the handler, otherwise the next iteration never starts. `flow.repeat` therefore re-opens a due delay to `pending` and lets the coordinator claim it again.
 - Record the next child as `pending` before starting a delay. After the wait, the ledger already names the next index, so a resume cannot invent a second copy of the same iteration. The unique key `(run_id, parent_node_id, child_index)` is the idempotency backstop.
 - A failed `flow.repeat` still ran completed child iterations. Saga compensation must include that failed node, then walk those children in reverse index order.
+- `resume_at` must be cleared when `flow.repeat` pauses for a child. A leftover expired timestamp makes the sweeper reopen the node and race the join. The join must also spawn the next child AFTER releasing its lock: on the sync queue the child can finish and re-enter `childCompleted()` before spawn returns.
+- If the process dies after `completeChild` and before the repeat advances, a redelivered completion must recompute the next step from the ledger. Recovering only a terminal parent leaves the loop stuck in `paused`.
 
 ## 2026-09-28 (v2.6, timed resume — core PR-B)
 

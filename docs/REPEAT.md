@@ -26,7 +26,9 @@ Outputs: `result` (last child output), `iterations`, `status` (`satisfied` or `e
 
 A child that pauses (approval, host gate, or timer) pauses the repeat node. When that child later finishes, the join continues the loop.
 
-A delay between iterations uses `resume_at` and `flow:resume-due-timers`. The worker does not `sleep`. A synchronous run may wait inline only up to `executor.max_inline_delay_seconds`; a longer wait must run queued. After the wait, `flow.repeat` re-enters instead of completing, so the next iteration can start.
+A delay between iterations uses `resume_at` and `flow:resume-due-timers`. The worker does not `sleep`. A synchronous run may wait inline only up to `executor.max_inline_delay_seconds`; a longer wait must run queued. After the wait, `flow.repeat` re-enters instead of completing, so the next iteration can start. `resume_at` is cleared whenever the node pauses to wait for a child, so the sweeper cannot treat that pause as a due delay.
+
+A custom run-node store that uses `flow.repeat` with `delaySeconds` or `backoff` must implement `Contracts\RepeatTimerRepository`. Without it the delay fails explicitly: the default timer resume would mark the node `succeeded` and close the loop.
 
 Embedded mode stamps the tenant on child runs and restores it on timer jobs. The sweeper uses `embedded.system_connection` under PostgreSQL row security. No sleep and no external call run inside an open host transaction.
 

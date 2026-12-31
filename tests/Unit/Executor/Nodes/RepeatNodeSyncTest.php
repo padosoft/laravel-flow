@@ -268,6 +268,49 @@ final class RepeatNodeSyncTest extends PersistenceTestCase
         ], []));
     }
 
+    public function test_backoff_rejects_negative_values_and_multiplier_below_one(): void
+    {
+        $validator = $this->app->make(GraphValidator::class);
+
+        foreach ([
+            ['strategy' => 'fixed', 'delaySeconds' => -1],
+            ['strategy' => 'exponential', 'delaySeconds' => 1, 'multiplier' => 0.5],
+            ['strategy' => 'fixed', 'delaySeconds' => 1, 'maxDelaySeconds' => -2],
+        ] as $backoff) {
+            try {
+                $validator->validate(new GraphDefinition([
+                    new GraphNode('repeat', 'flow.repeat', [
+                        'flow' => 'poller',
+                        'until' => $this->publishedUntil(),
+                        'maxIterations' => 2,
+                        'backoff' => $backoff,
+                    ]),
+                ], []));
+                $this->fail('invalid backoff must be rejected');
+            } catch (InvalidGraphException $e) {
+                $this->assertNotSame([], $e->violations());
+            }
+        }
+    }
+
+    public function test_backoff_delay_cannot_exceed_the_configured_cap(): void
+    {
+        $this->app['config']->set('laravel-flow.repeat.max_delay_seconds', 5);
+
+        $result = $this->runner()->run(new GraphDefinition([
+            new GraphNode('repeat', 'flow.repeat', [
+                'flow' => 'poller',
+                'input' => ['attempt' => 0, 'readyAfter' => 2],
+                'until' => $this->publishedUntil(),
+                'maxIterations' => 3,
+                'carry' => 'output',
+                'backoff' => ['strategy' => 'fixed', 'delaySeconds' => 9],
+            ]),
+        ], []), []);
+
+        $this->assertSame(NodeState::Failed, $result->nodeStates['repeat']);
+    }
+
     /**
      * @param  array<string, mixed>  $input
      */

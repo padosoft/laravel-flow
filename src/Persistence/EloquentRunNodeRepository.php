@@ -305,6 +305,8 @@ final class EloquentRunNodeRepository implements BranchAwareRunNodeRepository, R
             ->where('resume_at', '<=', $now);
         $this->scopeTenant($reopen);
 
+        // Keep resume_at so a crash after the flip can still recognise the
+        // reopen (isReopenedRepeatTimer). The next non-delay pause clears it.
         return $reopen->update([
             'status' => NodeState::Pending->value,
             'updated_at' => $this->newModel()->freshTimestamp(),

@@ -517,10 +517,48 @@ final class NodeExecutor
                 $this->beginStoreTransaction($store);
             }
 
-            $writeNode = function () use ($store, $runId, $node, $sequence, &$state, $dryRun, $resolved, $context, $routed, $attempts, $availableAt, $startedAt, $finishedAt, $activePorts, $resumeAt, $external, &$result): void {
+            $writeNode = function () use ($store, $runId, $node, $sequence, &$state, $dryRun, $resolved, $context, $routed, $attempts, $availableAt, $startedAt, $finishedAt, $activePorts, &$resumeAt, $external, &$result): void {
                 if ($external && $result->success && ! $result->paused && $resolved->handler instanceof AppliesExternalResult && ! $dryRun) {
                     $result = $resolved->handler->apply($context, $result);
                     $state = $this->stateFor($result);
+                }
+
+                // On the sync queue a child can finish before this persist.
+                // The join may already have completed the repeat or opened a
+                // delay; do not clobber that durable state with the stale pause.
+                if ($store !== null && $node->type === 'flow.repeat' && $state === NodeState::Paused) {
+                    foreach ($store->runNodes()->forRun($runId) as $row) {
+                        if ($row->node_id !== $node->id) {
+                            continue;
+                        }
+
+                        $rowState = NodeState::tryFrom((string) $row->status);
+                        $outputs = is_array($row->outputs) ? $row->outputs : [];
+
+                        if ($rowState === NodeState::Succeeded || $rowState === NodeState::Failed) {
+                            $state = $rowState;
+                            $result = $rowState === NodeState::Succeeded
+                                ? NodeResult::success($outputs)
+                                : NodeResult::failed(new FlowExecutionException((string) ($row->error_message ?? 'flow.repeat failed.')));
+
+                            return;
+                        }
+
+                        if (($outputs['phase'] ?? null) === 'delay' && $row->resume_at !== null) {
+                            $dueAt = DateTimeImmutable::createFromInterface($row->resume_at);
+
+                            // Only a still-future delay written by the join
+                            // must survive this persist. A due delay that was
+                            // reopened must be allowed to pause for the child.
+                            if ($dueAt > ($this->clock)()) {
+                                $resumeAt = $dueAt;
+                                $result = NodeResult::pausedUntil($resumeAt, $outputs);
+                                $state = NodeState::Paused;
+                            }
+                        }
+
+                        break;
+                    }
                 }
 
                 $this->persist($store, $runId, $node, $sequence, $state, $dryRun, [
@@ -539,8 +577,13 @@ final class NodeExecutor
                     // Only a branching node writes the column, so every other row is
                     // byte-identical to before and an unmigrated database keeps working.
                     ...($activePorts !== null ? ['active_ports' => $activePorts] : []),
-                    // Likewise only a timer pause writes resume_at.
-                    ...($resumeAt !== null ? ['resume_at' => $resumeAt] : []),
+                    // A timer pause writes resume_at. flow.repeat must also
+                    // CLEAR it on a non-delay pause: a leftover expired
+                    // resume_at would make the sweeper reopen the node while
+                    // a child is still running or paused.
+                    ...($node->type === 'flow.repeat'
+                        ? ['resume_at' => $resumeAt]
+                        : ($resumeAt !== null ? ['resume_at' => $resumeAt] : [])),
                 ]);
             };
 

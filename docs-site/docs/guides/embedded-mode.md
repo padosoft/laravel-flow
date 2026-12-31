@@ -42,6 +42,7 @@ Point `default_storage` at the same connection as the domain. Do not open Flow t
 | `TenantStamp` | Current tenant written on Flow rows when those tables stay in use. |
 | `ManagesNodeTransactions` | Optional. `beginNodeTransaction()`, `commitNodeTransaction()`, `rollBackNodeTransaction()`, and `nodeTransactionLevel()` keep a local node unit open while sleeps stay outside. A store that implements only `FlowStore` writes the last attempt and the node row in one `transaction()`, and refuses retry waits and inline timer sleeps. |
 | `SystemRunLookup` | Required for a custom embedded store. `findForSystem()` loads a run for the timer sweeper without the tenant filter. |
+| `RepeatTimerRepository` | Required when a custom run-node store runs `flow.repeat` with `delaySeconds` or `backoff`. A due delay must re-open the node, not complete it. |
 
 ## Transaction rules
 

@@ -121,12 +121,30 @@ final readonly class RepeatSpec
                 throw new RuntimeException('flow.repeat backoff.delaySeconds must be an integer >= 0.');
             }
 
+            if ((int) $backoffDelay > $maxDelaySeconds) {
+                throw new RuntimeException(sprintf('flow.repeat backoff.delaySeconds [%d] exceeds the configured cap [%d].', (int) $backoffDelay, $maxDelaySeconds));
+            }
+
+            $multiplier = $backoff['multiplier'] ?? 2.0;
+
+            if (! is_numeric($multiplier) || (float) $multiplier < 1) {
+                throw new RuntimeException('flow.repeat backoff.multiplier must be a number >= 1.');
+            }
+
+            $backoffMax = $backoff['maxDelaySeconds'] ?? $maxDelaySeconds;
+
+            if (! is_numeric($backoffMax) || (int) $backoffMax < 0) {
+                throw new RuntimeException('flow.repeat backoff.maxDelaySeconds must be an integer >= 0.');
+            }
+
+            if ((int) $backoffMax > $maxDelaySeconds) {
+                throw new RuntimeException(sprintf('flow.repeat backoff.maxDelaySeconds [%d] exceeds the configured cap [%d].', (int) $backoffMax, $maxDelaySeconds));
+            }
+
             $backoff['strategy'] = $strategy;
             $backoff['delaySeconds'] = (int) $backoffDelay;
-            $backoff['multiplier'] = is_numeric($backoff['multiplier'] ?? null) ? (float) $backoff['multiplier'] : 2.0;
-            $backoff['maxDelaySeconds'] = is_numeric($backoff['maxDelaySeconds'] ?? null)
-                ? (int) $backoff['maxDelaySeconds']
-                : $maxDelaySeconds;
+            $backoff['multiplier'] = (float) $multiplier;
+            $backoff['maxDelaySeconds'] = (int) $backoffMax;
         }
 
         if ($delaySeconds > $maxDelaySeconds) {

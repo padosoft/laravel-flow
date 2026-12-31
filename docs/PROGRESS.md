@@ -1,5 +1,9 @@
 # Progress
 
+## 2026-12-31 - PR #129 review fixes for `flow.repeat`
+
+Head after the independent review of `275c712`: delay pauses clear `resume_at`, a crash between `completeChild` and advancement recovers from the ledger, backoff caps and multiplier are validated, and a delayed `flow.repeat` fails if the store lacks `RepeatTimerRepository`. Do not merge or tag from this handoff.
+
 ## 2026-12-31 - Flow 3.3.0 `flow.repeat` on branch `cursor/flow-repeat-node-d193`
 
 Additive `flow.repeat` for bounded until-loops. Local gates: Pint pass, PHPStan clean, Unit 1139 / Architecture 6 / Contract 161. PostgreSQL RLS coverage is in `EmbeddedPostgresRlsTest`. Local Copilot CLI is installed (1.0.129) but cannot authenticate in this environment (`Authentication token found but could not be validated`, GitHub 403). Do not merge or tag from this handoff; independent review comes first.

@@ -159,7 +159,7 @@ final class RepeatNode implements CompensatableNode, FlowNodeHandler
 
                 return NodeResult::pausedUntil(
                     $this->repeat->resumeAt($decision['seconds']),
-                    $decision['progress'],
+                    [...$decision['progress'], 'phase' => 'delay', 'next_index' => $decision['index']],
                 );
             }
 
@@ -198,7 +198,7 @@ final class RepeatNode implements CompensatableNode, FlowNodeHandler
 
                 return NodeResult::pausedUntil(
                     $this->repeat->resumeAt($after['seconds']),
-                    $after['progress'],
+                    [...$after['progress'], 'phase' => 'delay', 'next_index' => $after['index']],
                 );
             }
         }

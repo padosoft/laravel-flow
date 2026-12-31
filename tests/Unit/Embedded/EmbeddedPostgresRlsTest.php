@@ -112,6 +112,7 @@ final class EmbeddedPostgresRlsTest extends PersistenceTestCase
 
         DomainWriteNode::$invocations = 0;
         TimerNode::$executions = 0;
+        PollStatusNode::$invocations = 0;
         Carbon::setTestNow();
 
         $stamp = new ArrayTenantStamp('org_id');
@@ -302,6 +303,93 @@ final class EmbeddedPostgresRlsTest extends PersistenceTestCase
         });
 
         $this->assertSame(0, $hidden);
+    }
+
+    public function test_repeat_delay_is_resumed_by_the_sweeper_through_the_system_connection(): void
+    {
+        $this->ensureSystemRole();
+        $this->grantSystemRole();
+
+        $pdo = DB::connection('pgsql_flow')->getPdo();
+
+        foreach (['flow_runs', 'flow_run_nodes'] as $table) {
+            $pdo->exec('ALTER TABLE '.$table.' ENABLE ROW LEVEL SECURITY');
+            $pdo->exec('ALTER TABLE '.$table.' FORCE ROW LEVEL SECURITY');
+            $pdo->exec('DROP POLICY IF EXISTS '.$table.'_org ON '.$table);
+            $pdo->exec("CREATE POLICY {$table}_org ON {$table} USING (org_id = current_setting('app.org_id', true))");
+        }
+
+        $stamp = $this->app->make(TenantStamp::class);
+        $this->assertInstanceOf(ArrayTenantStamp::class, $stamp);
+        $this->app->instance(ExecutionContextResolver::class, new class($stamp) implements ExecutionContextResolver
+        {
+            public function __construct(private readonly ArrayTenantStamp $stamp) {}
+
+            public function capture(): array
+            {
+                return ['org_id' => $this->stamp->tenantId() ?? 'org-a', 'tenant' => $this->stamp->tenantId() ?? 'org-a'];
+            }
+
+            public function restore(array $context, \Closure $callback): mixed
+            {
+                $tenant = isset($context['org_id']) && is_string($context['org_id']) ? $context['org_id'] : 'org-a';
+                $previous = $this->stamp->tenantId();
+                $this->stamp->setTenantId($tenant);
+
+                try {
+                    return DB::connection('pgsql_flow')->transaction(function () use ($callback, $tenant): mixed {
+                        DB::connection('pgsql_flow')->statement("SET LOCAL app.org_id = '".$tenant."'");
+
+                        return $callback();
+                    });
+                } finally {
+                    $this->stamp->setTenantId($previous);
+                }
+            }
+        });
+        $this->app->forgetInstance(FlowEngine::class);
+
+        DB::connection('pgsql_flow')->transaction(function (): void {
+            DB::connection('pgsql_flow')->statement("SET LOCAL app.org_id = 'org-a'");
+            $repository = $this->app->make(DefinitionRepository::class);
+            $stored = $repository->createDraft('poller', new GraphDefinition([new GraphNode('poll', 'test.poll')], []));
+            $repository->publish('poller', $stored->version);
+        });
+
+        Carbon::setTestNow('2026-12-31 10:00:00');
+        $graph = new GraphDefinition([
+            new GraphNode('repeat', 'flow.repeat', [
+                'flow' => 'poller',
+                'input' => ['attempt' => 0, 'readyAfter' => 2],
+                'until' => ['op' => 'and', 'items' => [['field' => 'poll.status', 'operator' => 'eq', 'value' => 'published']]],
+                'maxIterations' => 3,
+                'carry' => 'output',
+                'delaySeconds' => 1,
+            ]),
+        ], []);
+
+        $runId = DB::connection('pgsql_flow')->transaction(function () use ($graph): string {
+            DB::connection('pgsql_flow')->statement("SET LOCAL app.org_id = 'org-a'");
+
+            return $this->app->make(FlowEngine::class)->dispatchGraph($graph, []);
+        });
+
+        $stamp->setTenantId(null);
+        $this->app['config']->set('laravel-flow.embedded.system_connection', 'pgsql_system');
+        $this->app->forgetInstance(FlowStore::class);
+        $this->app->forgetInstance(FlowEngine::class);
+
+        Carbon::setTestNow('2026-12-31 10:00:02');
+        $this->artisan('flow:resume-due-timers --sync')->assertExitCode(0);
+
+        $status = DB::connection('pgsql_flow')->transaction(function () use ($runId): ?string {
+            DB::connection('pgsql_flow')->statement("SET LOCAL app.org_id = 'org-a'");
+
+            return FlowRunRecord::query()->where('id', $runId)->value('status');
+        });
+
+        $this->assertSame(RunState::Succeeded->value, $status);
+        $this->assertSame(2, PollStatusNode::$invocations);
     }
 
     public function test_timer_sweeper_fails_when_system_connection_role_cannot_bypass_rls(): void

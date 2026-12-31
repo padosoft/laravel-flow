@@ -258,6 +258,22 @@ final class GraphValidator
             $violations[] = "Node [{$node->id}]: flow.repeat accepts delaySeconds or backoff, not both.";
         }
 
+        if (isset($config['backoff']) && is_array($config['backoff'])) {
+            $backoff = $config['backoff'];
+
+            if (isset($backoff['delaySeconds']) && (! is_numeric($backoff['delaySeconds']) || (int) $backoff['delaySeconds'] < 0)) {
+                $violations[] = "Node [{$node->id}]: flow.repeat backoff.delaySeconds must be >= 0.";
+            }
+
+            if (isset($backoff['maxDelaySeconds']) && (! is_numeric($backoff['maxDelaySeconds']) || (int) $backoff['maxDelaySeconds'] < 0)) {
+                $violations[] = "Node [{$node->id}]: flow.repeat backoff.maxDelaySeconds must be >= 0.";
+            }
+
+            if (isset($backoff['multiplier']) && (! is_numeric($backoff['multiplier']) || (float) $backoff['multiplier'] < 1)) {
+                $violations[] = "Node [{$node->id}]: flow.repeat backoff.multiplier must be >= 1.";
+            }
+        }
+
         foreach (['carry' => ['original', 'output', 'merge'], 'onExhausted' => ['fail', 'succeed'], 'onChildFailure' => ['fail', 'iterate']] as $key => $allowed) {
             if (isset($config[$key]) && ! in_array($config[$key], $allowed, true)) {
                 $violations[] = "Node [{$node->id}]: flow.repeat {$key} is invalid.";

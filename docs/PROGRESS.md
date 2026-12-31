@@ -2,7 +2,7 @@
 
 ## 2026-12-31 - Flow 3.3.0 `flow.repeat` on branch `cursor/flow-repeat-node-d193`
 
-Additive `flow.repeat` for bounded until-loops. Local gates: Pint pass, PHPStan clean, Unit 1139 / Architecture 6 / Contract 161. PostgreSQL RLS coverage is in `EmbeddedPostgresRlsTest`. Do not merge or tag from this handoff; independent review comes first.
+Additive `flow.repeat` for bounded until-loops. Local gates: Pint pass, PHPStan clean, Unit 1139 / Architecture 6 / Contract 161. PostgreSQL RLS coverage is in `EmbeddedPostgresRlsTest`. Local Copilot CLI is installed (1.0.129) but cannot authenticate in this environment (`Authentication token found but could not be validated`, GitHub 403). Do not merge or tag from this handoff; independent review comes first.
 
 ## 2026-12-30 - Flow 3.2 third review fixes on PR #128
 

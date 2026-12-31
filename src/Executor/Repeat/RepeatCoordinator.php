@@ -81,15 +81,36 @@ final class RepeatCoordinator
                 }
 
                 if ($childState !== null && $childState->isTerminal()) {
+                    $inspectedIndex = (int) $last->child_index;
                     $output = is_array($child->output) ? $child->output : [];
                     $completed = $this->children->completeChild($childRunId, $childState->value, $output, ($this->clock)());
                     $rows = $this->children->forParent((string) $last->run_id, (string) $last->parent_node_id);
 
-                    $last = $rows->last();
-                    $ledgerStatus = $last !== null ? (string) $last->status : $childState->value;
-                    $output = $last !== null && is_array($last->outputs) ? $last->outputs : $output;
+                    // The join may already have completed this child and
+                    // recorded the next iteration. Evaluating until, or
+                    // applying onChildFailure, against that later row would
+                    // fail the loop or read the next input as if it were
+                    // the finished child's output.
+                    if ($this->ledgerAdvancedPast($rows, $inspectedIndex)) {
+                        return ['kind' => 'paused'];
+                    }
 
-                    return $this->afterIteration($spec, $rows, $ledgerStatus === RunState::Succeeded->value, $output, $ledgerStatus);
+                    if (! $completed) {
+                        foreach ($rows as $row) {
+                            if ((int) $row->child_index === $inspectedIndex && is_array($row->outputs)) {
+                                $output = $row->outputs;
+                                break;
+                            }
+                        }
+                    }
+
+                    return $this->afterIteration(
+                        $spec,
+                        $rows,
+                        $childState === RunState::Succeeded,
+                        $output,
+                        $childState->value,
+                    );
                 }
             }
 
@@ -549,6 +570,20 @@ final class RepeatCoordinator
         }
 
         return null;
+    }
+
+    /**
+     * @param  Collection<int, FlowNodeChildRecord>  $rows
+     */
+    private function ledgerAdvancedPast(Collection $rows, int $childIndex): bool
+    {
+        foreach ($rows as $row) {
+            if ((int) $row->child_index > $childIndex) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function assertRepeatTimerStore(): void

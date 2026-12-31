@@ -1,5 +1,9 @@
 # Progress
 
+## 2026-12-31 - PR #129 second review: inspect race
+
+`RepeatCoordinator::inspect()` now evaluates the child that just finished. If the join has already recorded a later iteration, inspect returns paused and does not apply `until` or `onChildFailure` to that later row. The user asked to squash-merge, tag `v3.3.0`, and publish the GitHub release after CI is green.
+
 ## 2026-12-31 - PR #129 review fixes for `flow.repeat`
 
 Head after the independent review of `275c712`: delay pauses clear `resume_at`, a crash between `completeChild` and advancement recovers from the ledger, backoff caps and multiplier are validated, and a delayed `flow.repeat` fails if the store lacks `RepeatTimerRepository`. Do not merge or tag from this handoff.

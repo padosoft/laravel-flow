@@ -7,6 +7,7 @@
 - A failed `flow.repeat` still ran completed child iterations. Saga compensation must include that failed node, then walk those children in reverse index order.
 - `resume_at` must be cleared when `flow.repeat` pauses for a child. A leftover expired timestamp makes the sweeper reopen the node and race the join. The join must also spawn the next child AFTER releasing its lock: on the sync queue the child can finish and re-enter `childCompleted()` before spawn returns.
 - If the process dies after `completeChild` and before the repeat advances, a redelivered completion must recompute the next step from the ledger. Recovering only a terminal parent leaves the loop stuck in `paused`.
+- `RepeatCoordinator::inspect()` must judge the child it started with. If the join has already completed that child and recorded a later iteration, the last ledger row is pending or running: evaluating `until` or `onChildFailure` against that row fails the loop or reads the next input as the finished output. Return paused and leave the advance to the join.
 
 ## 2026-09-28 (v2.6, timed resume — core PR-B)
 

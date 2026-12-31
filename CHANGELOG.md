@@ -14,7 +14,7 @@ Additive `flow.repeat` control node. Graphs that do not use it keep the 3.2 beha
 
 - **`flow.repeat`**: sequential child runs of a published flow until `until` matches, capped by required `maxIterations`. Each iteration is a `flow_node_children` row keyed by `(run, node, index)`.
 - Delay and backoff use the existing durable timers. A due `flow.repeat` delay re-opens the node so the next iteration can start. `resume_at` is cleared on a non-delay pause. A custom store must implement `RepeatTimerRepository` to run a delayed `flow.repeat`.
-- A paused child pauses the repeat node. Child failure fails the node, or counts as an iteration when `onChildFailure=iterate`.
+- A paused child pauses the repeat node. Child failure fails the node, or counts as an iteration when `onChildFailure=iterate`. Inspect evaluates the child that just finished; if the join has already advanced the ledger, it leaves the next step to the join.
 - Dry-run skips the node. `DryRunPlanner` multiplies the `iterations` cost hint by `maxIterations`.
 - Saga compensation of a `flow.repeat` walks completed child iterations in reverse order.
 - `GraphValidator` requires `maxIterations`, a valid `until` group, and a published child flow.
